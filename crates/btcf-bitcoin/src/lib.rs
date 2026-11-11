@@ -68,6 +68,60 @@ pub fn deposit_address(
         network,
     ))
 }
+
+/// What a Bitcoin transaction must contain for validators to mint BTCf.
+///
+/// The sender already has a 32-byte account. One output pays the reserve (its value is the
+/// collateral). Another output in the same transaction is `OP_RETURN` plus those 32 bytes: the
+/// account the protocol credits. No other shape is a mint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintMessage {
+    pub vout: u32,
+    pub sats: u64,
+    pub recipient: [u8; 32],
+}
+
+pub fn parse_mint_message(tx: &bitcoin::Transaction, reserve_script: &ScriptBuf) -> Option<MintMessage> {
+    let mut collateral = None;
+    for (i, out) in tx.output.iter().enumerate() {
+        if &out.script_pubkey == reserve_script {
+            if collateral.is_some() {
+                return None;
+            }
+            collateral = Some((i as u32, out.value.to_sat()));
+        }
+    }
+    let (vout, sats) = collateral.filter(|(_, sats)| *sats > 0)?;
+    let mut recipient = None;
+    for out in &tx.output {
+        let Some(address) = op_return_address(&out.script_pubkey) else {
+            continue;
+        };
+        if recipient.is_some() {
+            return None;
+        }
+        recipient = Some(address);
+    }
+    let recipient = recipient.filter(|address| *address != [0u8; 32])?;
+    Some(MintMessage { vout, sats, recipient })
+}
+
+fn op_return_address(script: &ScriptBuf) -> Option<[u8; 32]> {
+    let mut instructions = script.instructions();
+    let op = instructions.next()?.ok()?;
+    let data = instructions.next()?.ok()?;
+    if instructions.next().is_some() {
+        return None;
+    }
+    match (op, data) {
+        (bitcoin::script::Instruction::Op(OP_RETURN), bitcoin::script::Instruction::PushBytes(bytes))
+            if bytes.len() == 32 =>
+        {
+            bytes.as_bytes().try_into().ok()
+        }
+        _ => None,
+    }
+}
 pub fn reserve_address(network: Network, m: u8, pubkeys: &[PublicKey]) -> Result<Address> {
     deposit_address(network, [0; 32], m, pubkeys)
 }

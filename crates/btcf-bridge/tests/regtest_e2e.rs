@@ -125,8 +125,10 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     let listeners: Vec<TcpListener> = (0..4).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     let burls: Vec<String> = listeners.iter().map(|l| format!("http://{}", l.local_addr().unwrap())).collect();
     let stop = Arc::new(AtomicBool::new(false));
+    let down: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
     let mut threads = Vec::new();
     for (i, l) in listeners.into_iter().enumerate() {
+        let down = down[i].clone();
         let nodes = std::iter::once(i).chain((0..4).filter(|j| *j != i)).map(&node).collect();
         let peers = burls.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, u)| RpcClient::new(u).unwrap()).collect();
         let btc = BitcoinRpc::new(&url, USER, PASS).unwrap();
@@ -134,7 +136,7 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
         b.serve(l).unwrap();
         let stop = stop.clone();
         threads.push(thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) && !down.load(Ordering::Relaxed) {
                 b.step();
                 b.log.clear();
                 thread::sleep(Duration::from_millis(300));
@@ -142,13 +144,13 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
         }));
     }
 
-    // 1. Deposit 0.5 test BTC to alice's personal federation address.
+    // 1. Alice already has an account. Her Bitcoin transaction pays the reserve (collateral)
+    //    and names that account in an OP_RETURN output of the same transaction.
     let alice = Keypair::new_from_array([0xa1; 32]);
     let bob = Keypair::new_from_array([0xb0; 32]);
-    let dep = node(1).call("btcf_getDepositAddress", json!([alice.pubkey().to_string()])).unwrap();
-    let address = dep["address"].as_str().unwrap().to_owned();
-    assert!(address.starts_with("bcrt1"), "regtest P2WSH address: {address}");
-    wallet.call("sendtoaddress", json!([address, 0.5])).unwrap();
+    let reserve = cfg.reserve_address().unwrap();
+    assert!(reserve.starts_with("bcrt1"), "regtest reserve address: {reserve}");
+    send_mint(&wallet, &reserve, &alice.pubkey().to_bytes(), "0.5");
     rpc.call("generatetoaddress", json!([1, mining])).unwrap();
     thread::sleep(Duration::from_secs(2));
     assert_eq!(node(0).balance(&alice.pubkey()).unwrap()["btcf"], 0, "1 confirmation of 2: not credited yet");
@@ -203,6 +205,48 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     assert_eq!(status["bitcoin_sats"], 50_000_000 - payout);
     eprintln!("reserve check: {status}");
 
+    // 5. A validator's bridge fails, then a burst of withdrawals: the 3 remaining signers still
+    //    reach the 3-of-4 threshold and pay every redemption, one Bitcoin transaction each.
+    down[3].store(true, Ordering::Relaxed);
+    thread::sleep(Duration::from_secs(1));
+    let before = node(0).call("btcf_getLedger", json!([])).unwrap()["reserveTotal"].as_u64().unwrap();
+    let burst: Vec<String> = (0..6).map(|_| wallet.call("getnewaddress", json!([])).unwrap().as_str().unwrap().to_owned()).collect();
+    let c = node(1);
+    let blockhash = c.latest_blockhash().unwrap();
+    let mut sigs = Vec::new();
+    for (k, addr) in burst.iter().enumerate() {
+        let script = hex(wallet.call("getaddressinfo", json!([addr])).unwrap()["scriptPubKey"].as_str().unwrap());
+        // Distinct amounts make distinct transactions under the same blockhash.
+        let amount = UNIT / 100 + k as u64;
+        let tx = Transaction::new_signed_with_payer(&[ix::request_redeem(&alice.pubkey(), amount, 0, script)], Some(&alice.pubkey()), &[&alice], blockhash);
+        sigs.push(c.send(&tx).unwrap());
+    }
+    for sig in &sigs {
+        c.wait(sig, Duration::from_secs(30)).unwrap().0.unwrap();
+    }
+    let pending = node(0).call("btcf_getRedeems", json!([])).unwrap();
+    assert_eq!(pending.as_array().unwrap().len(), 6, "six redemptions queued at once");
+    let owed: u64 = pending.as_array().unwrap().iter().map(|r| r["payoutSats"].as_u64().unwrap()).sum();
+    wait_for("the burst to be paid with one bridge down", 300, || {
+        rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        node(2).call("btcf_getRedeems", json!([])).ok()?.as_array()?.is_empty().then_some(())
+    });
+    for (addr, r) in burst.iter().zip(pending.as_array().unwrap()) {
+        let got = btc_to_sats(&wallet.call("getreceivedbyaddress", json!([addr, 1])).unwrap().to_string()).unwrap();
+        assert_eq!(got, r["payoutSats"].as_u64().unwrap() - cfg.withdrawal_fee_sats, "redemption {} paid to its own address", r["id"]);
+    }
+    let ledger = node(1).call("btcf_getLedger", json!([])).unwrap();
+    assert_eq!(ledger["reserveCommitted"], 0);
+    assert_eq!(ledger["reserveTotal"].as_u64().unwrap(), before - owed);
+    let status = wait_for("a reserve check after the burst", 60, || {
+        let v = RpcClient::new(&burls[1]).unwrap().call("bridge_status", json!([])).ok()?;
+        let r = v["state"]["reserve"].clone();
+        (r["ledger_sats"] == ledger["reserveTotal"]).then_some(r)
+    });
+    assert_eq!(status["bitcoin_sats"], status["ledger_sats"], "after the burst, Bitcoin reserve == books: {status}");
+    eprintln!("after 6 withdrawals with one bridge down: {status}");
+
     // Every node agrees.
     let tip = node(0).slot().unwrap();
     wait_for("all nodes at the tip", 30, || (0..4).all(|i| node(i).slot().unwrap_or(0) >= tip).then_some(()));
@@ -217,6 +261,20 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
         h.stop();
     }
     let _ = std::fs::remove_dir_all(&net);
+}
+
+fn send_mint(wallet: &BitcoinRpc, reserve: &str, account: &[u8; 32], amount: &str) {
+    let data: String = account.iter().map(|b| format!("{b:02x}")).collect();
+    let raw = wallet
+        .call("createrawtransaction", json!([[], {reserve: amount, "data": data}]))
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let funded = wallet.call("fundrawtransaction", json!([raw])).unwrap();
+    let signed = wallet.call("signrawtransactionwithwallet", json!([funded["hex"].as_str().unwrap()])).unwrap();
+    assert!(signed["complete"].as_bool().unwrap_or(false), "could not sign the mint transaction: {signed}");
+    wallet.call("sendrawtransaction", json!([signed["hex"].as_str().unwrap()])).unwrap();
 }
 
 fn hex(s: &str) -> Vec<u8> {

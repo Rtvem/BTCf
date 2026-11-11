@@ -281,6 +281,36 @@ fn unknown_scripts_and_small_deposits_are_ignored() {
 }
 
 #[test]
+fn a_mint_transaction_pays_the_reserve_and_names_an_existing_account() {
+    let (fed, _) = common::keys();
+    let reserve = fed.reserve_script().unwrap().to_p2wsh();
+    let account = [9u8; 32];
+    let note = bitcoin::script::Builder::new()
+        .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+        .push_slice(account)
+        .into_script();
+    let tx = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![
+            TxOut { value: Amount::from_sat(50_000_000), script_pubkey: reserve.clone() },
+            TxOut { value: Amount::from_sat(0), script_pubkey: note },
+        ],
+    };
+    let mint = parse_mint_message(&tx, &reserve).unwrap();
+    assert_eq!(mint, MintMessage { vout: 0, sats: 50_000_000, recipient: account });
+
+    let mut paid_elsewhere = tx.clone();
+    paid_elsewhere.output[0].script_pubkey = fed.script(account).unwrap().to_p2wsh();
+    assert!(parse_mint_message(&paid_elsewhere, &reserve).is_none());
+
+    let mut unnamed = tx.clone();
+    unnamed.output.pop();
+    assert!(parse_mint_message(&unnamed, &reserve).is_none());
+}
+
+#[test]
 fn frozen_address_vectors() {
     let (fed, _) = common::keys();
     let vectors: serde_json::Value = serde_json::from_str(include_str!("vectors.json")).unwrap();

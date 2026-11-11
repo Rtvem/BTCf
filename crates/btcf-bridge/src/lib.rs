@@ -2,9 +2,9 @@
 //! (BTCf identity, Bitcoin multisig key) and nothing else: no key is ever shared or gathered.
 //!
 //! Each step:
-//! 1. learns the deposit recipients registered on the nodes and watches their P2WSH scripts on
-//!    Bitcoin (`btcf_bitcoin::watcher`: confirmations, reorg alerts);
-//! 2. attests every confirmed, not yet credited deposit (`AttestDeposit`); the chain credits it
+//! 1. watches the reserve address. A mint is a Bitcoin transaction that pays that address
+//!    (the collateral) and carries the sender's existing account in an `OP_RETURN` output;
+//! 2. attests every confirmed, not yet credited mint (`AttestDeposit`); the chain credits it
 //!    once a quorum of validators agree;
 //! 3. coordinator only (validator 0): builds the withdrawal PSBT of the oldest pending redemption,
 //!    asks the other bridges to co-sign, finalizes and broadcasts it once the threshold is met;
@@ -337,9 +337,8 @@ impl Bridge {
 
     fn deposits(&mut self) -> Result<()> {
         let s = self.shared.clone();
-        let mut scripts = s.scripts(&s.recipients())?;
-        // Change returns to the reserve script: it is not a deposit.
-        scripts.retain(|_, r| *r != [0u8; 32]);
+        let reserve = s.fed.reserve_script().map_err(e)?.to_p2wsh();
+        let scripts = BTreeMap::from([(reserve, [0u8; 32])]);
         if scripts.is_empty() {
             return Ok(());
         }
@@ -379,6 +378,14 @@ impl Bridge {
                     && a["attesters"].as_array().into_iter().flatten().any(|k| k.as_str() == Some(me.as_str()))
             });
             if mine {
+                continue;
+            }
+            let tx = s.btc.transaction(d.outpoint.txid).map_err(e)?;
+            let reserve = s.fed.reserve_script().map_err(e)?.to_p2wsh();
+            let mint = btcf_bitcoin::parse_mint_message(&tx, &reserve);
+            let matches = mint.is_some_and(|m| m.vout == d.outpoint.vout && m.sats == d.sats && m.recipient == d.recipient);
+            if !matches {
+                self.note(format!("ignore {}: the transaction is not collateral plus the existing account", d.outpoint));
                 continue;
             }
             let txid = d.outpoint.txid.to_byte_array();

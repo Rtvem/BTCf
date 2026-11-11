@@ -124,24 +124,40 @@ impl DepositWatcher {
             }
             hashes.push(hash);
             for tx in &block.txdata {
-                for (vout, out) in tx.output.iter().enumerate() {
-                    if let Some(recipient) = next.config.scripts.get(&out.script_pubkey) {
-                        if out.value.to_sat() >= next.config.minimum_sats {
-                            let outpoint = OutPoint {
-                                txid: tx.compute_txid(),
-                                vout: u32::try_from(vout)?,
-                            };
+                let txid = tx.compute_txid();
+                if let Some(reserve) = next.config.scripts.iter().find(|(_, recipient)| **recipient == [0u8; 32]) {
+                    if let Some(mint) = crate::parse_mint_message(tx, reserve.0) {
+                        if mint.sats >= next.config.minimum_sats {
+                            let outpoint = OutPoint { txid, vout: mint.vout };
                             seen.insert(
                                 outpoint.to_string(),
                                 Deposit {
                                     outpoint,
-                                    recipient: *recipient,
-                                    sats: out.value.to_sat(),
+                                    recipient: mint.recipient,
+                                    sats: mint.sats,
                                     height: h,
                                     block: hash,
                                 },
                             );
                         }
+                    }
+                }
+                for (vout, out) in tx.output.iter().enumerate() {
+                    if let Some(recipient) = next.config.scripts.get(&out.script_pubkey) {
+                        if *recipient == [0u8; 32] || out.value.to_sat() < next.config.minimum_sats {
+                            continue;
+                        }
+                        let outpoint = OutPoint { txid, vout: u32::try_from(vout)? };
+                        seen.insert(
+                            outpoint.to_string(),
+                            Deposit {
+                                outpoint,
+                                recipient: *recipient,
+                                sats: out.value.to_sat(),
+                                height: h,
+                                block: hash,
+                            },
+                        );
                     }
                 }
             }

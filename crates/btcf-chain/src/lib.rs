@@ -14,7 +14,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use btcf_core::quorum::threshold;
-use btcf_core::{EpochReport, Ledger, Params, RedeemReceipt, UnstakeReceipt, MAX_VALIDATORS};
+use btcf_core::{EpochReport, Ledger, Params, RedeemReceipt, UnstakeReceipt, EPOCH_SECONDS, MAX_VALIDATORS, UNIT};
+
+/// Months, in chain epochs, before a joiner may verify transactions.
+pub const OBSERVE_AFTER: i64 = 6 * EPOCH_SECONDS;
+/// Months from the stake before they may vote on BTC and BTCf sends.
+pub const VOTE_AFTER: i64 = 12 * EPOCH_SECONDS;
+/// Samples required so that 95 % is not an empty record.
+pub const MIN_CHECKS: u64 = 20;
+/// Floor of accepted checks over all checks, in percent.
+pub const MIN_ACCURACY_PERCENT: u64 = 95;
+
+/// BTCf that covers one bitcoin at the current rate. At parity this is one BTCf.
+pub fn bond_covering_one_btc(reserve_free: u64, supply_eff: u64) -> Result<u64> {
+    if reserve_free == 0 || supply_eff == 0 {
+        return Ok(UNIT);
+    }
+    let need = (UNIT as u128)
+        .checked_mul(supply_eff as u128)
+        .ok_or_else(overflow)?;
+    let bond = (need + reserve_free as u128 - 1) / reserve_free as u128;
+    u64::try_from(bond).map_err(|_| overflow())
+}
+
+/// A joiner. The bond itself sits with the runtime; this is the clock and the score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidacy {
+    pub since: i64,
+    pub hits: u64,
+    pub misses: u64,
+    pub last_slot: Option<u64>,
+    /// Compressed Bitcoin key for the reserve multisig. Absent until they may vote.
+    pub signing_key: Option<[u8; 33]>,
+}
 
 /// Validator identifiers: any ordered, copyable key (the chain uses the validator's 32-byte account,
 /// the differential tests use the reference model's `u64`).
@@ -56,6 +88,12 @@ pub enum Error {
     NothingToClaim,
     /// This Bitcoin output has already been credited.
     DuplicateDeposit,
+    /// Verification is only counted between six months and one year.
+    NotObserving,
+    /// This block was already scored.
+    AlreadyChecked,
+    /// The signing address is accepted only once the joiner may vote.
+    NotYetVoting,
 }
 
 impl From<btcf_core::Error> for Error {
@@ -85,6 +123,8 @@ pub struct Bank<V = u64> {
     ledger: Ledger,
     /// Active federation and the points each member earned in the current epoch.
     validators: BTreeMap<V, u64>,
+    /// Stake is locked. They verify after six months and vote only after a year at 95 %.
+    candidates: BTreeMap<V, Candidacy>,
     /// Unclaimed rewards of every validator ever active. Their sum is `V`.
     balances: BTreeMap<V, u64>,
     redeems: BTreeMap<RedeemId, u64>,
@@ -102,6 +142,7 @@ impl<V: ValidatorId> Bank<V> {
             ledger,
             balances: federation.keys().map(|v| (*v, 0)).collect(),
             validators: federation,
+            candidates: BTreeMap::new(),
             redeems: BTreeMap::new(),
             tickets: BTreeMap::new(),
             deposits: BTreeSet::new(),
@@ -119,6 +160,10 @@ impl<V: ValidatorId> Bank<V> {
     /// Active federation with the points of the current epoch.
     pub fn validators(&self) -> &BTreeMap<V, u64> {
         &self.validators
+    }
+
+    pub fn candidates(&self) -> &BTreeMap<V, Candidacy> {
+        &self.candidates
     }
 
     pub fn validator_balances(&self) -> &BTreeMap<V, u64> {
@@ -354,6 +399,89 @@ impl<V: ValidatorId> Bank<V> {
         Ok(())
     }
 
+    /// Records the stake moment. The account does not sign until `seat_ready` accepts them.
+    pub fn enroll(&mut self, now: i64, validator: V) -> Result<()> {
+        if self.validators.contains_key(&validator) || self.candidates.contains_key(&validator) {
+            return Err(Error::DuplicateValidator);
+        }
+        self.candidates.insert(
+            validator,
+            Candidacy { since: now, hits: 0, misses: 0, last_slot: None, signing_key: None },
+        );
+        Ok(())
+    }
+
+    /// One verification of the latest block. Only counted from month 6 to month 12, once per slot.
+    pub fn note_check(&mut self, now: i64, validator: V, correct: bool, slot: u64) -> Result<()> {
+        let c = self.candidates.get_mut(&validator).ok_or(Error::UnknownValidator)?;
+        let age = now.saturating_sub(c.since);
+        if age < OBSERVE_AFTER || age >= VOTE_AFTER {
+            return Err(Error::NotObserving);
+        }
+        if c.last_slot == Some(slot) {
+            return Err(Error::AlreadyChecked);
+        }
+        c.last_slot = Some(slot);
+        if correct {
+            c.hits = c.hits.checked_add(1).ok_or_else(overflow)?;
+        } else {
+            c.misses = c.misses.checked_add(1).ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+
+    /// The compressed Bitcoin key used in the reserve multisig.
+    /// Refused until the joiner has the right to vote on sends.
+    pub fn declare_signing_key(&mut self, now: i64, validator: V, key: [u8; 33]) -> Result<()> {
+        let c = self.candidates.get_mut(&validator).ok_or(Error::UnknownValidator)?;
+        if !eligible(now, c) {
+            return Err(Error::NotYetVoting);
+        }
+        if key[0] != 2 && key[0] != 3 {
+            return Err(Error::Engine(btcf_core::Error::InvalidParams));
+        }
+        c.signing_key = Some(key);
+        Ok(())
+    }
+
+    /// Seats candidates who may vote and have given their multisig key. Up to 16.
+    pub fn seat_ready(&mut self, now: i64) -> Result<Vec<V>> {
+        let mut ready: Vec<V> = self
+            .candidates
+            .iter()
+            .filter(|(_, c)| eligible(now, c) && c.signing_key.is_some())
+            .map(|(v, _)| *v)
+            .collect();
+        ready.sort();
+        let mut seated = Vec::new();
+        for v in ready {
+            if self.validators.len() >= MAX_VALIDATORS {
+                break;
+            }
+            self.candidates.remove(&v);
+            self.validators.insert(v, 0);
+            self.balances.entry(v).or_insert(0);
+            seated.push(v);
+        }
+        Ok(seated)
+    }
+
+    /// Drops a candidate, or an active validator if at least one signer would remain.
+    /// The caller returns the locked BTCf.
+    pub fn resign(&mut self, validator: V) -> Result<()> {
+        if self.candidates.remove(&validator).is_some() {
+            return Ok(());
+        }
+        if !self.validators.contains_key(&validator) {
+            return Err(Error::UnknownValidator);
+        }
+        if self.validators.len() <= 1 {
+            return Err(Error::QuorumNotReached);
+        }
+        self.validators.remove(&validator);
+        Ok(())
+    }
+
     /// Governance: replaces the active federation. Attesters earn their point first; kept members
     /// keep their points, new ones start at 0, removed ones lose theirs (their balance stays claimable).
     pub fn set_validators(&mut self, validators: &[V], attesters: &[V]) -> Result<()> {
@@ -407,6 +535,14 @@ fn federation<V: ValidatorId>(validators: &[V]) -> Result<BTreeMap<V, u64>> {
         }
     }
     Ok(set)
+}
+
+fn eligible(now: i64, c: &Candidacy) -> bool {
+    if now.saturating_sub(c.since) < VOTE_AFTER {
+        return false;
+    }
+    let total = c.hits.saturating_add(c.misses);
+    total >= MIN_CHECKS && c.hits.saturating_mul(100) >= MIN_ACCURACY_PERCENT.saturating_mul(total)
 }
 
 fn sum(mut values: impl Iterator<Item = u64>) -> Result<u128> {
@@ -502,6 +638,23 @@ mod tests {
         assert_eq!(b.deposit(T0 + EPOCH_SECONDS + 1, outpoint(2), UNIT, &[1, 2, 3]), Err(Error::UnknownValidator));
         let owed = b.validator_balances()[&1];
         assert_eq!(b.claim_validator(1), Ok(owed));
+        b.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn a_joiner_gives_a_signing_key_only_once_they_may_vote() {
+        let mut b = bank();
+        b.enroll(T0, 9).unwrap();
+        let key = [2u8; 33];
+        assert_eq!(b.declare_signing_key(T0 + VOTE_AFTER, 9, key), Err(Error::NotYetVoting));
+        for slot in 1..=MIN_CHECKS {
+            b.note_check(T0 + OBSERVE_AFTER + slot as i64, 9, true, slot).unwrap();
+        }
+        assert!(b.seat_ready(T0 + VOTE_AFTER).unwrap().is_empty());
+        b.declare_signing_key(T0 + VOTE_AFTER, 9, key).unwrap();
+        assert_eq!(b.seat_ready(T0 + VOTE_AFTER).unwrap(), vec![9]);
+        assert!(b.validators().contains_key(&9));
+        assert_eq!(bond_covering_one_btc(2 * UNIT, 4 * UNIT).unwrap(), 2 * UNIT);
         b.check_invariants().unwrap();
     }
 }

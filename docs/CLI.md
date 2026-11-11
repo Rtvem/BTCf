@@ -20,7 +20,10 @@ scripts/localnet.sh status
 scripts/localnet.sh reset   # arrête les nœuds et efface .localnet/
 ```
 
-`start` exécute `btcf-node genesis --validators 4 --out .localnet`, puis quatre processus `btcf-node run` :
+`start` exécute `btcf-node genesis --validators 4 --out .localnet`, puis quatre processus `btcf-node run`.
+Si `bitcoind` est installé, il lance aussi un nœud regtest isolé dans `.localnet/bitcoind`, écrit `.localnet/bridge.json`
+(quorum Bitcoin `floor(2n/3)+1`, 2 confirmations) et un pont par validateur. L’interface est alors
+`http://127.0.0.1:8899/`. Sans `bitcoind`, la chaîne démarre quand même, mais aucun dépôt ni rachat Bitcoin n’est possible.
 
 | Nœud | RPC | P2P | Journal |
 |---|---|---|---|
@@ -70,6 +73,28 @@ Crée une paire de clés de test (format JSON Solana) ; refuse d'écraser un fic
 Affiche la clé publique.
 `btcf address --key alice.json`
 
+### `btcf join --key FILE`
+Verrouille l'équivalent d'un BTC en BTCf. La clé de signature n'est pas demandée.
+`btcf join --key alice.json`
+
+### `btcf verify --key FILE`
+Vérifie le dernier bloc. Compté seulement entre six mois et un an après `join`.
+`btcf verify --key alice.json`
+
+### `btcf declare-signer --key FILE --btc-key HEX`
+Donne la clé Bitcoin compressée (33 octets) pour le multisig. Refusé avant le droit de vote.
+`btcf declare-signer --key alice.json --btc-key 02...`
+
+### `btcf leave --key FILE`
+Arrête le validateur et rend la mise.
+`btcf leave --key alice.json`
+
+### `btcf mint-info --key FILE --bridge FILE`
+L'adresse du compte existe déjà (`btcf address`). La commande affiche l'adresse de réserve et le `OP_RETURN` à
+mettre dans la même transaction Bitcoin. Un UTXO paie la réserve : ce montant est le collatéral. L'autre porte
+l'adresse déjà connue. Les validateurs, en voyant cette transaction, émettent les BTCf sur cette chaîne.
+`btcf mint-info --key alice.json --bridge .localnet/bridge.json`
+
 ### `btcf balance (--key FILE | PUBKEY)`
 Affiche le solde BTCf, les parts sBTCf et leur valeur.
 `btcf balance --key alice.json`
@@ -90,9 +115,10 @@ Convertit des parts sBTCf en ticket de sortie (unbonding).
 Réclame un ticket après l'unbonding et le convertit en BTCf.
 `btcf claim --key alice.json --ticket 3`
 
-### `btcf redeem --key FILE --amount BTCF --script HEX`
-Demande un rachat : la fédération paie le script Bitcoin (`scriptPubkey` en hexadécimal).
-`btcf redeem --key alice.json --amount 0.5 --script 0014...`
+### `btcf redeem --key FILE --amount BTCF --address ADRESSE`
+Commande de rachat. Le message porte l'adresse Bitcoin où la caisse doit envoyer. La transaction paie le frais
+normal du réseau. Si la majorité des validateurs la voit, ils envoient les BTC.
+`btcf redeem --key alice.json --amount 0.5 --address bcrt1q...`
 
 ### `btcf advance-epoch --key FILE`
 Clôt l'époque mensuelle ; opération permissionless et gratuite.

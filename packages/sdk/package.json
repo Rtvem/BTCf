@@ -1,0 +1,13 @@
+{
+  "name": "@btcf/sdk",
+  "version": "0.1.0",
+  "description": "BTCf TypeScript SDK: keys, Solana-format transactions for the BTCf chain, instruction encoders, JSON-RPC client. Test networks only.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "test": "node --test src/*.test.ts"
+  },
+  "engines": { "node": ">=23.6" }
+}

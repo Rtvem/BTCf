@@ -9,7 +9,8 @@
 > contrôle `liquid` et plancher de supply `MIN_SUPPLY` au rachat (§4.2), ajustements de réserve votés (§4.4),
 > pondération des points en 128 bits (§5.2), cas limites assumés (§10).
 
-> Statut : prototype de recherche. Non audité. Réseaux de test uniquement (Bitcoin regtest/Signet, chaîne BTCf locale).
+> Statut : chaîne indépendante, sans émetteur et sans opérateur. Non audité. Le pont Bitcoin refuse toute autre
+> chaîne que regtest et Signet.
 > Ce document fait foi pour la politique monétaire : le moteur Rust (`crates/btcf-core`), le modèle de référence
 > Python (`reference/`) et la banque de la chaîne (`crates/btcf-chain`) doivent s'y conformer bit à bit.
 >
@@ -47,7 +48,10 @@ sont vérifiées (`checked_*`) : un dépassement est une erreur, jamais une tron
 | `MAX_FEE_BPS` | `100` | plafond des frais de conversion (1 %) |
 | `MAX_UNBONDING_SECONDS` | `7_776_000` (90 j) | plafond du délai de sortie |
 
-Paramètres de configuration (bornés) : `mint_fee_bps` (défaut 0, max 100), `redeem_fee_bps` (défaut 10, max 100),
+Paramètres de configuration (bornés) : `mint_fee_bps` (max 100), `redeem_fee_bps` (max 100) ; la genèse de la chaîne
+BTCf les fixe tous deux à **0** : une émission ou un rachat ne paie que le frais réseau en BTCf (et, pour un rachat, le
+frais du mineur Bitcoin du paiement). Le moteur garde `redeem_fee_bps = 10` par défaut pour ses vecteurs différentiels.
+Autres paramètres :
 `min_redeem_sats` (défaut 10 000, ≥ 1), `min_deposit_sats` (défaut 10 000, ≥ 1), `min_stake` (défaut 1 000 fsat, ≥ 1),
 `unbonding_seconds` (défaut 604 800, de 0 à `MAX_UNBONDING_SECONDS`), `btc_confirmations` (défaut 6, hors moteur).
 
@@ -231,10 +235,11 @@ parts virtuelles (pas d'attaque du premier déposant, pas de cagnotte pour un st
 
 ## 7. Validateurs
 
-Les validateurs BTCf sont les `n ≤ 16` membres de la fédération de cette chaîne. Ils ne sont pas les validateurs d'un
-cluster Solana. Ils (1) observent Bitcoin et attestent les dépôts, (2) cosignent les transactions de la réserve
-(multisignature `m`-sur-`n`), (3) attestent le règlement des rachats, (4) gouvernent les paramètres et leur propre
-composition, (5) produisent les blocs de la chaîne BTCf.
+Un validateur signe les blocs et, avec la majorité, les paiements Bitcoin de la caisse. Il n'est pas nommé par
+une personne. Pour entrer, un compte verrouille l'équivalent d'un BTC en BTCf, au taux du moment. Cette somme lui est rendue
+s'il s'arrête. Pendant six mois il ne fait rien. Les six mois suivants il vérifie les blocs. Au bout d'un an,
+et seulement s'il a au moins 95 % de vérifications justes sur au moins 20 blocs, il peut donner sa clé Bitcoin
+pour le multisig de la caisse. Avant ce droit de vote, cette clé n'est pas demandée, et il ne signe aucun envoi.
 
 Seuil : `q = floor(2n/3) + 1` attestations distinctes pour toute action.
 
@@ -254,8 +259,13 @@ Adresse de dépôt par bénéficiaire, dérivable et vérifiable par tous (P2WSH
 <m> <pk_1> … <pk_n> <n> OP_CHECKMULTISIG          (clés triées lexicographiquement)
 ```
 
-Identité d'un dépôt : `(txid, vout)`. Un dépôt n'est attestable que si la sortie paie exactement le script dérivé du
-bénéficiaire, pour un montant ≥ `min_deposit_sats`, avec ≥ `btc_confirmations` confirmations sur la meilleure chaîne
+L'adresse du compte BTCf existe avant le dépôt. Une transaction Bitcoin d'émission contient, dans le même message :
+
+- un UTXO qui paie l'adresse de réserve de la fédération : son montant en sats est le collatéral ;
+- un UTXO `OP_RETURN` de 32 octets : l'adresse déjà existante à laquelle les BTCf sont émis.
+
+Identité d'un dépôt : `(txid, vout)` de l'UTXO de collatéral. Il n'est attestable que si les deux sorties sont
+présentes, pour un montant ≥ `min_deposit_sats`, avec ≥ `btc_confirmations` confirmations sur la meilleure chaîne
 vue par le validateur. La chaîne enregistre un reçu indexé par `(txid, vout)` : une seconde exécution du même
 dépôt échoue structurellement.
 

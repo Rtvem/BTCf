@@ -4,12 +4,17 @@
 //! btcf [--url http://127.0.0.1:8899] <command>
 //!   keygen --out FILE                         new test keypair (Solana JSON format)
 //!   address --key FILE
+//!   mint-info --key FILE --bridge FILE         reserve address and existing account for a Bitcoin mint
+//!   join --key FILE                            lock 1 BTC of BTCf to become a validator
+//!   verify --key FILE                          check the latest block during the probation
+//!   declare-signer --key FILE --btc-key HEX    multisig key, only after the right to vote
+//!   leave --key FILE                           stop and unlock the bond
 //!   balance (--key FILE | PUBKEY)
 //!   transfer --key FILE --to PUBKEY --amount BTCF [--sponsor FILE]
 //!   stake --key FILE --amount BTCF            BTCf -> sBTCf
 //!   unstake --key FILE --shares N             sBTCf -> unbonding ticket
 //!   claim --key FILE --ticket ID              ticket -> BTCf, after unbonding
-//!   redeem --key FILE --amount BTCF --script HEX     BTCf -> BTC (federation pays the script)
+//!   redeem --key FILE --amount BTCF --address BTCADDR  command + Bitcoin address; normal tx fee only
 //!   advance-epoch --key FILE                  closes the monthly epoch (permissionless, free)
 //!   claim-rewards --key FILE                  validator rewards and fees (free)
 //!   fed-deposit --keys F1,F2,F3 --to PUBKEY --txid HEX --vout N --sats N   (test federation)
@@ -24,6 +29,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use btcf_node::bridge::BridgeConfig;
 use btcf_node::client::RpcClient;
 use btcf_node::keyfile::{self, format_amount, parse_amount};
 use btcf_runtime::instruction as ix;
@@ -134,6 +140,41 @@ fn run(args: &Args) -> Result<(), String> {
             println!("{}", args.key("--key")?.pubkey());
             Ok(())
         }
+        "join" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::join(&k.pubkey())], &[&k])
+        }
+        "verify" => {
+            let k = args.key("--key")?;
+            let hash = c.latest_blockhash()?.to_bytes();
+            send(&c, &[ix::check(&k.pubkey(), hash)], &[&k])
+        }
+        "declare-signer" => {
+            let k = args.key("--key")?;
+            let raw = hex(&args.need("--btc-key")?)?;
+            let key: [u8; 33] = raw.try_into().map_err(|_| "clé Bitcoin : 33 octets compressés".to_string())?;
+            send(&c, &[ix::declare_signer(&k.pubkey(), key)], &[&k])
+        }
+        "leave" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::leave(&k.pubkey())], &[&k])
+        }
+        "mint-info" => {
+            let k = args.key("--key")?;
+            let cfg = BridgeConfig::load(&PathBuf::from(args.need("--bridge")?))?;
+            let reserve = cfg.reserve_address()?;
+            let data: String = k.pubkey().to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let announced = c.call("btcf_getReserve", json!([]))?;
+            let on_chain = announced["address"].as_str().unwrap_or("");
+            if on_chain != reserve {
+                return Err(format!("le nœud annonce la réserve {on_chain}, bridge.json donne {reserve}"));
+            }
+            println!("{}", k.pubkey());
+            println!("réserve {reserve}");
+            println!("OP_RETURN {data}");
+            println!("une transaction Bitcoin : un UTXO paie la réserve (son montant est le collatéral), un UTXO OP_RETURN porte l'adresse ci-dessus, qui existe déjà. Les validateurs émettent les BTCf automatiquement.");
+            Ok(())
+        }
         "balance" => {
             let key = match args.value("--key") {
                 Some(_) => args.key("--key")?.pubkey(),
@@ -171,7 +212,15 @@ fn run(args: &Args) -> Result<(), String> {
         }
         "redeem" => {
             let k = args.key("--key")?;
-            let script = hex(&args.need("--script")?)?;
+            let script = match args.value("--address") {
+                Some(addr) => btcf_bitcoin::bitcoin::Address::from_str(&addr)
+                    .map_err(|e| format!("adresse Bitcoin : {e}"))?
+                    .assume_checked()
+                    .script_pubkey()
+                    .as_bytes()
+                    .to_vec(),
+                None => hex(&args.need("--script")?)?,
+            };
             send(&c, &[ix::request_redeem(&k.pubkey(), parse_amount(&args.need("--amount")?)?, 0, script)], &[&k])
         }
         "advance-epoch" => {

@@ -93,11 +93,13 @@ impl From<GenesisParams> for Params {
 }
 
 impl Default for GenesisParams {
+    /// No protocol fee on minting or redeeming: the only cost of a transaction is the network fee
+    /// in BTCf (and, for a redemption, the Bitcoin miner fee of the payment).
     fn default() -> Self {
         let p = Params::default();
         Self {
-            mint_fee_bps: p.mint_fee_bps,
-            redeem_fee_bps: p.redeem_fee_bps,
+            mint_fee_bps: 0,
+            redeem_fee_bps: 0,
             min_deposit_sats: p.min_deposit_sats,
             min_redeem_sats: p.min_redeem_sats,
             min_stake: p.min_stake,
@@ -174,6 +176,8 @@ pub struct Runtime {
     fee_per_signature: u64,
     bank: Bank<Pubkey>,
     accounts: BTreeMap<Pubkey, Account>,
+    /// BTCf locked by accounts waiting to become validators, or already seated. Spendable balance excludes it.
+    bonds: BTreeMap<Pubkey, u64>,
     redeems: BTreeMap<u64, RedeemRecord>,
     ticket_owners: BTreeMap<u64, Pubkey>,
     /// Individual attestations not yet at quorum, with the validators that made them.
@@ -264,6 +268,7 @@ impl Runtime {
             fee_per_signature: genesis.fee_per_signature,
             bank,
             accounts: BTreeMap::new(),
+            bonds: BTreeMap::new(),
             redeems: BTreeMap::new(),
             ticket_owners: BTreeMap::new(),
             attestations: BTreeMap::new(),
@@ -442,7 +447,8 @@ impl Runtime {
 
     fn debit(&mut self, key: &Pubkey, btcf: u64, sbtcf: u64) -> Result<(), TxError> {
         let a = self.accounts.get(key).copied().unwrap_or_default();
-        if a.btcf < btcf || a.sbtcf < sbtcf {
+        let bond = self.bonds.get(key).copied().unwrap_or(0);
+        if a.btcf < btcf || a.sbtcf < sbtcf || a.btcf - btcf < bond {
             return Err(TxError::InsufficientBalance);
         }
         let a = Account { btcf: a.btcf - btcf, sbtcf: a.sbtcf - sbtcf };
@@ -556,9 +562,54 @@ impl Runtime {
                     self.credit(&validator, amount, 0)?;
                     logs.push(format!("validator rewards claimed: {amount} fsat"));
                 }
+                BankInstruction::Join => {
+                    ix.expect_len(1)?;
+                    let who = ix.writable_signer(0)?;
+                    let held = self.bonds.get(&who).copied().unwrap_or(0);
+                    let free = self.account(&who).btcf.saturating_sub(held);
+                    let quote = self.bank.ledger();
+                    let bond = btcf_chain::bond_covering_one_btc(
+                        quote.reserve_free().map_err(|e| TxError::Bank(format!("{e:?}")))?,
+                        quote.effective_supply().map_err(|e| TxError::Bank(format!("{e:?}")))?,
+                    )?;
+                    if free < bond {
+                        return Err(TxError::InsufficientBalance);
+                    }
+                    self.bonds.insert(who, held + bond);
+                    self.bank.enroll(now, who)?;
+                    logs.push(format!(
+                        "validator candidate {who}: {bond} fsat locked, equal to 1 BTC; signing key asked only after one year"
+                    ));
+                }
+                BankInstruction::DeclareSigner { key } => {
+                    ix.expect_len(1)?;
+                    let who = ix.signer(0)?;
+                    let key: [u8; 33] = key.as_slice().try_into().map_err(|_| TxError::InvalidInstructionData)?;
+                    self.bank.declare_signing_key(now, who, key)?;
+                    logs.push(format!("validator candidate {who} gave a multisig key"));
+                }
+                BankInstruction::Check { hash } => {
+                    ix.expect_len(1)?;
+                    let who = ix.signer(0)?;
+                    let claimed = Hash::new_from_array(*hash);
+                    let correct = self.is_recent_blockhash(&claimed);
+                    self.bank.note_check(now, who, correct, self.slot)?;
+                    logs.push(format!("candidate {who} check {}", if correct { "ok" } else { "wrong" }));
+                }
+                BankInstruction::Leave => {
+                    ix.expect_len(1)?;
+                    let who = ix.writable_signer(0)?;
+                    self.bank.resign(who)?;
+                    self.bonds.remove(&who);
+                    logs.push(format!("validator {who} stopped; bond unlocked"));
+                }
                 BankInstruction::AdvanceEpoch => {
                     ix.expect_len(0)?;
                     let o = self.bank.advance_epoch(now)?;
+                    let seated = self.bank.seat_ready(now)?;
+                    if !seated.is_empty() {
+                        logs.push(format!("seated {} validator(s) into the signing set", seated.len()));
+                    }
                     logs.push(format!(
                         "epoch {} closed: emission {} fsat (validators {}, stakers {})",
                         o.report.epoch, o.report.emission, o.report.validator_minted, o.report.staker_minted
@@ -688,6 +739,15 @@ impl Runtime {
         h.update(self.bank.next_redeem_id().to_le_bytes());
         h.update(self.bank.next_ticket_id().to_le_bytes());
         section(&mut h, b"validators", self.bank.validators().iter().map(|(k, p)| [k.as_ref(), &p.to_le_bytes()].concat()));
+        section(&mut h, b"candidates", self.bank.candidates().iter().map(|(k, c)| {
+            let mut v = k.as_ref().to_vec();
+            v.extend_from_slice(&c.since.to_le_bytes());
+            v.extend_from_slice(&c.hits.to_le_bytes());
+            v.extend_from_slice(&c.misses.to_le_bytes());
+            v.extend_from_slice(c.signing_key.as_ref().map(|b| b.as_slice()).unwrap_or(&[]));
+            v
+        }));
+        section(&mut h, b"bonds", self.bonds.iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"balances", self.bank.validator_balances().iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"tickets", self.bank.tickets().iter().map(|(id, t)| {
             [id.to_le_bytes(), t.assets.to_le_bytes(), t.unlock_ts.to_le_bytes()].concat()

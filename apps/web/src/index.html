@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTCf — réserve et compte</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <p class="mark">BTCf</p>
+      <p class="lede">Part d’une réserve Bitcoin. Chaîne indépendante sans émetteur : les validateurs la tiennent, personne seul. Solana n’en est que le modèle d’exécution. Non audité. Réseaux de test uniquement.</p>
+    </div>
+    <p id="net" class="net" role="status">Nœud non interrogé.</p>
+  </header>
+
+  <main>
+    <section class="book" aria-labelledby="book-title">
+      <h1 id="book-title">Couverture</h1>
+      <p class="fraction" id="coverage"><span class="num">—</span><span class="bar"></span><span class="den">—</span></p>
+      <p class="fraction-note" id="coverage-note">P = réserve libre / supply effective, en BTC par BTCf. L’émission de 4 % par an (25 % validateurs, 75 % stakers) fait baisser ce rapport.</p>
+      <dl class="facts" id="facts"></dl>
+    </section>
+
+    <section class="you" aria-labelledby="you-title">
+      <h2 id="you-title">Votre compte de test</h2>
+      <p class="warn">La clé reste dans cet onglet. Ne l’utilisez pas ailleurs, et n’envoyez jamais de bitcoins réels.</p>
+      <div class="row">
+        <button type="button" id="new-key">Générer une clé de test</button>
+        <label class="file">Importer un fichier de clé
+          <input id="import-key" type="file" accept="application/json,.json">
+        </label>
+        <button type="button" id="save-key">Télécharger la clé</button>
+        <button type="button" id="forget-key">Oublier la clé</button>
+      </div>
+      <p id="address">Aucune clé chargée.</p>
+      <dl class="facts" id="balances"></dl>
+
+      <h3>Recevoir des BTCf contre des BTC</h3>
+      <div id="deposit"><p>Chargez une clé : votre adresse BTCf existe avant tout dépôt.</p></div>
+      <form id="deposit-status">
+        <h3>Suivre une émission</h3>
+        <label>txid Bitcoin <input name="txid" required spellcheck="false" autocomplete="off" minlength="64" maxlength="64"></label>
+        <label>vout du collatéral <input name="vout" required inputmode="numeric" value="0"></label>
+        <button type="submit">Voir le statut</button>
+        <p id="deposit-result" role="status"></p>
+      </form>
+    </section>
+
+    <section class="ops" aria-labelledby="ops-title">
+      <h2 id="ops-title">Mouvements</h2>
+      <p id="op-status" role="status" aria-live="polite"></p>
+
+      <form id="transfer">
+        <h3>Envoyer des BTCf</h3>
+        <label>Destinataire <input name="to" required autocomplete="off" spellcheck="false"></label>
+        <label>Montant BTCf <input name="amount" required inputmode="decimal" placeholder="0.5"></label>
+        <button type="submit">Envoyer</button>
+      </form>
+
+      <form id="redeem">
+        <h3>Convertir des BTCf en BTC</h3>
+        <p>Pas de frais de protocole : le frais réseau en BTCf, puis le frais du mineur Bitcoin déduit du paiement. Les BTC partent de la caisse quand la majorité des validateurs a signé.</p>
+        <label>Montant BTCf <input name="amount" required inputmode="decimal"></label>
+        <label>Adresse Bitcoin <input name="address" required spellcheck="false" autocomplete="off" placeholder="bcrt1q…"></label>
+        <button type="submit">Demander les BTC</button>
+      </form>
+
+      <form id="stake">
+        <h3>Staker</h3>
+        <label>Montant BTCf <input name="amount" required inputmode="decimal"></label>
+        <button type="submit">Obtenir des sBTCf</button>
+      </form>
+
+      <form id="unstake">
+        <h3>Sortir du staking</h3>
+        <label>Parts sBTCf, en entier <input name="shares" required inputmode="numeric"></label>
+        <button type="submit">Créer un ticket</button>
+      </form>
+
+      <form id="claim">
+        <h3>Récupérer un ticket</h3>
+        <label>Numéro <input name="ticket" required inputmode="numeric"></label>
+        <button type="submit">Récupérer</button>
+      </form>
+
+      <form id="epoch">
+        <h3>Époque mensuelle</h3>
+        <p>Clôturer le mois est ouvert à tous et gratuit. Les récompenses viennent de l’émission, pas d’un rendement extérieur.</p>
+        <button type="submit">Clôturer l’époque</button>
+      </form>
+
+      <form id="rewards">
+        <h3>Récompenses de validateur</h3>
+        <button type="submit">Retirer mes récompenses</button>
+      </form>
+
+      <form id="validator">
+        <h3>Devenir validateur</h3>
+        <p>La mise vaut 1 BTC en BTCf au taux du moment ; elle est rendue à l’arrêt. Six mois sans rôle, six mois de vérifications, puis le vote si au moins 95 % de 20 vérifications ou plus sont justes. La clé Bitcoin du multisig n’est demandée qu’à ce moment.</p>
+        <p id="candidacy"></p>
+        <div class="row">
+          <button type="button" id="join">Verrouiller la mise</button>
+          <button type="button" id="verify">Vérifier le dernier bloc</button>
+          <button type="button" id="leave">Arrêter et récupérer la mise</button>
+        </div>
+        <label>Clé Bitcoin compressée (hex, 33 octets) <input name="btckey" spellcheck="false" autocomplete="off" placeholder="02…"></label>
+        <button type="submit">Donner la clé du multisig</button>
+      </form>
+    </section>
+
+    <section class="log" aria-labelledby="log-title">
+      <h2 id="log-title">Ce qui est déjà écrit</h2>
+      <h3>Tickets de sortie</h3>
+      <ul id="tickets"></ul>
+      <h3>Rachats Bitcoin en attente</h3>
+      <ul id="redeems"></ul>
+      <h3>Historique du compte</h3>
+      <ul id="history"></ul>
+      <h3>Validateurs</h3>
+      <ul id="validators"></ul>
+      <h3>Frais et délais</h3>
+      <dl class="facts" id="fees"></dl>
+      <h3>Risques et limites</h3>
+      <ul class="limits">
+        <li>Non audité. Réseaux de test uniquement : Bitcoin regtest ou Signet.</li>
+        <li>La caisse est un multisig des validateurs : aucun ne peut la dépenser seul, mais une majorité malveillante le pourrait.</li>
+        <li>Un bloc est final dès que le quorum l’a certifié (BFT, finalité en un créneau). L’acceptation par le nœud n’est pas une finalité.</li>
+        <li>Une émission attend les confirmations Bitcoin puis le quorum des validateurs ; une transaction dans le mempool n’est pas un crédit.</li>
+        <li>Un rachat n’est payé qu’une fois la transaction Bitcoin confirmée et attestée par les validateurs.</li>
+        <li>Pas de slashing. L’émission de 4 % n’est pas un rendement garanti : elle dilue les détenteurs qui ne stakent pas.</li>
+        <li>Un validateur admis après un an n’entre pas encore automatiquement dans le multisig Bitcoin de la caisse.</li>
+      </ul>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

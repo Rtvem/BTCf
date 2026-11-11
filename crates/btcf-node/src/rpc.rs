@@ -204,7 +204,7 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
         "btcf_getValidators" => {
             let bank = rt.bank();
             let mut keys: Vec<&Pubkey> = bank.validator_balances().keys().collect();
-            for k in bank.validators().keys() {
+            for k in bank.validators().keys().chain(bank.candidates().keys()) {
                 if !keys.contains(&k) {
                     keys.push(k);
                 }
@@ -217,6 +217,9 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                     "active": bank.validators().contains_key(k),
                     "points": bank.validators().get(k).copied().unwrap_or(0),
                     "unclaimed": bank.validator_balances().get(k).copied().unwrap_or(0),
+                    "candidateSince": bank.candidates().get(k).map(|c| c.since),
+                    "checks": bank.candidates().get(k).map(|c| c.hits + c.misses),
+                    "signingKey": bank.candidates().get(k).and_then(|c| c.signing_key.map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())),
                 }))
                 .collect::<Vec<_>>()))
         }

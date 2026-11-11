@@ -1,24 +1,74 @@
 # BTCf
 
-Prototype de recherche d'un actif adossé à une réserve de bitcoins : 1 BTCf est une part d'une réserve BTC sous
-séquestre multisignature d'une fédération de validateurs, avec une émission de 4 % par an (au plus) répartie entre
-validateurs (25 %) et stakers (75 %).
+BTCf est une chaîne indépendante dont l'unique actif circulant, le BTCf, est une part d'une réserve de bitcoins.
+La réserve est une adresse multisignature des validateurs : aucun ne peut la dépenser seul et sa clé n'est jamais
+reconstituée. La chaîne n'a pas d'émetteur ni d'opérateur ; elle est tenue par ses validateurs.
 
-> **Non audité. Réseaux de test uniquement** (Bitcoin regtest/Signet, chaîne BTCf locale). Aucune clé ni aucun fonds réel.
+- **BTCf** : la monnaie de la chaîne. Tous les frais se paient en BTCf.
+- **sBTCf** : les parts de staking (pool BTCf).
+- **Inflation** : 4 % par an, composée mensuellement, 25 % aux validateurs et 75 % aux stakers.
+- **Couverture** `P = réserve libre / supply effective` (BTC par BTCf) : 1 BTCf = 1 BTC à l'origine.
 
-`docs/SPEC.md` (v0.3) fait foi pour la politique monétaire. BTCf est sa propre chaîne : Solana en est le modèle
-d'exécution (comptes, transactions atomiques, créneaux), pas un réseau hôte.
+Il n'existe aucun autre jeton : la chaîne n'a que deux programmes intégrés (jetons et banque) et aucun déploiement
+de programme. Solana en est la base technique (format des transactions et des clés, comptes, RPC compatible),
+pas le réseau hôte : BTCf n'est pas un jeton sur Solana.
+
+> **Non audité. Réseaux de test uniquement** : Bitcoin regtest ou Signet (le pont refuse toute autre chaîne), chaîne
+> BTCf locale. Aucune clé ni aucun fonds réel.
+
+## Utiliser la chaîne
+
+Le pont entre Bitcoin et BTCf ne passe par aucun site : ce sont des transactions.
+
+**BTC → BTCf.** Votre adresse BTCf existe déjà (`btcf keygen`, ou l'interface). Vous envoyez **une** transaction
+Bitcoin avec deux sorties : un paiement à l'adresse de la caisse (son montant est le collatéral) et un `OP_RETURN` de
+32 octets qui porte votre adresse BTCf. Chaque validateur voit la transaction sur Bitcoin, attend les confirmations
+et l'atteste ; au quorum `floor(2n/3)+1`, la chaîne émet les BTCf au taux courant, inflation courue comprise. Une
+même sortie Bitcoin n'émet qu'une fois.
+
+```sh
+btcf mint-info --key moi.json --bridge .localnet/bridge.json      # adresse de la caisse + OP_RETURN
+bitcoin-cli -regtest -named send outputs='[{"<caisse>":0.5},{"data":"<op_return>"}]'
+```
+
+**BTCf → BTC.** Une transaction BTCf porte la commande et votre adresse Bitcoin. Elle ne paie que le frais réseau
+(aucun frais de protocole). Les validateurs construisent le paiement depuis la caisse et le signent ; dès que le
+seuil de signatures est atteint, il part sur Bitcoin, avec le frais du mineur déduit. Le rachat est réglé sur la
+chaîne quand le quorum a attesté la transaction Bitcoin confirmée.
+
+```sh
+btcf redeem --key moi.json --amount 0.2 --address bcrt1q...
+```
+
+**Sur la chaîne** : `btcf transfer` (avec `--sponsor` pour faire payer le frais par un autre compte), `stake`,
+`unstake`, `claim`, `advance-epoch`, `claim-rewards`. Guide complet : `docs/CLI.md`.
+
+**Validateurs.** Pour entrer, un compte verrouille l'équivalent de 1 BTC en BTCf au taux du moment (`btcf join`) ;
+la mise est rendue s'il s'arrête (`btcf leave`). Six mois sans rôle, puis six mois de vérifications (`btcf verify`).
+Après un an, et seulement avec au moins 95 % de vérifications justes sur au moins 20, il donne sa clé Bitcoin
+(`btcf declare-signer`) et entre dans l'ensemble qui vote les blocs et les envois. La clé n'est pas demandée avant.
+
+**Réseau local** (WSL/Linux) : `scripts/localnet.sh start` lance 4 validateurs, un `bitcoind` regtest isolé, un pont
+par validateur et l'interface sur <http://127.0.0.1:8899/>. `scripts/btc-regtest.sh` joue le portefeuille Bitcoin de
+test (envoi d'une émission, minage).
 
 ## Contenu
 
 | Chemin | Rôle |
 |---|---|
-| `docs/SPEC.md` | spécification monétaire : unités, constantes, état, conversion, émission, staking, invariants |
+| `docs/SPEC.md` | spécification : unités, émission, staking, validateurs, pont, invariants |
+| `docs/THREAT_MODEL.md` | modèle de menaces et limites |
 | `crates/btcf-core` | moteur monétaire `no_std`, sans dépendance, entiers vérifiés uniquement |
-| `crates/btcf-chain` | banque de la chaîne : fédération, quorum `floor(2n/3)+1`, points, registres des rachats, tickets de sortie, soldes des validateurs et dépôts Bitcoin crédités (un `(txid, vout)` au plus une fois) |
-| `crates/btcf-bitcoin` | intégration Bitcoin : adresses de dépôt P2WSH, observateur avec réorganisations, PSBT multisig de retrait (voir son `README.md` et `VALIDATION.md`) |
+| `crates/btcf-chain` | banque : fédération, quorum, points, rachats, tickets de sortie, candidats validateurs, dépôts crédités |
+| `crates/btcf-runtime` | exécution des transactions au format Solana : BTCf/sBTCf, banque, frais en BTCf, attestations |
+| `crates/btcf-node` | nœud validateur : consensus BFT (Tendermint), réseau, journal des blocs, JSON-RPC, CLI `btcf` |
+| `crates/btcf-bitcoin` | Bitcoin : adresse de la caisse, lecture des émissions `OP_RETURN`, réorganisations, PSBT multisig |
+| `crates/btcf-bridge` | pont d'un validateur : attestations d'émission, cosignature et attestation des paiements |
 | `crates/btcf-sim` | simulateur économique (`scripts/sim.sh`) |
-| `reference/` | modèle de référence Python indépendant et vecteurs de test différentiels (`vectors/FORMAT.md`, `NOTES.md`) |
+| `packages/sdk` | SDK TypeScript sans dépendance : clés Ed25519 WebCrypto, transactions, instructions, RPC |
+| `apps/web` | interface (français) servie par le nœud ; `node apps/web/build.mjs` produit `apps/web/dist` |
+| `reference/` | modèle de référence Python indépendant et vecteurs différentiels |
+| `docs/research/zbtcf.md` | étude de faisabilité zBTCf (non implémenté) |
 
 ## Vérifier
 
@@ -26,36 +76,14 @@ Dans WSL/Linux (la machine de développement a peu de mémoire : une seule compi
 
 ```sh
 . scripts/dev-env.sh
-scripts/test-core.sh --workspace            # tous les tests Rust ; journal complet dans .logs/
-python3 reference/test_ref.py               # modèle Python contre ses vecteurs, invariants
-python3 reference/gen_vectors.py --check    # les vecteurs versionnés sont à jour
-
-# Jeu différentiel complet (26 séquences par profil, ≈ 28 Mo, hors du dépôt)
-python3 reference/gen_vectors.py --sequences 26 --out /tmp/btcf-vectors-full
-BTCF_VECTORS_DIR=/tmp/btcf-vectors-full scripts/test-core.sh -p btcf-chain --test vectors -- --nocapture
+scripts/test-core.sh --workspace --release     # tous les tests Rust ; journal complet dans .logs/
+(cd packages/sdk && node --test src/*.test.ts) # SDK, dont les octets figés de docs/instruction-vectors.json
+python3 reference/test_ref.py                  # modèle Python contre ses vecteurs, invariants
+scripts/localnet.sh start && node apps/web/e2e.mjs   # parcours complet dans un navigateur (playwright-core)
 ```
 
-Le test d'intégration `btcf-bitcoin` démarre un `bitcoind` regtest isolé
-(`crates/btcf-bitcoin/install-bitcoin.sh`) ; sans `bitcoind`, il affiche SKIP.
-
-## État vérifié (v0.1.0, 11/11/2026)
-
-- `cargo test --workspace` : 54 tests, 0 échec, 0 avertissement (moteur, propriétés et invariants, banque,
-  simulateur, Bitcoin unitaire et regtest).
-- Différentiel Rust ↔ Python : les 6 800 étapes des vecteurs versionnés et les 44 200 étapes du jeu complet
-  (10 profils, dont `u64_edges`, `caps`, `chaos`) donnent le même résultat, la même erreur et le même état complet,
-  bit à bit ; la banque vérifie ses invariants après chaque étape réussie.
-- Le test différentiel détecte une mutation d'un satoshi (arrondi des frais de rachat).
-
-## Écarts connus
-
-- Noms d'erreurs : le modèle Python distingue `ZeroMint` (dépôt, remboursement), `ZeroShares` (stake) et
-  `EpochNotEnded`, là où le moteur Rust renvoie `ZeroAmount` et `EpochNotOver`. La correspondance est explicite dans
-  `crates/btcf-chain/tests/vectors.rs` ; `reference/vectors/FORMAT.md` les présente à tort comme des noms du moteur Rust.
-- Les vecteurs ne contiennent pas d'identifiant de dépôt Bitcoin : le test en dérive un unique par étape.
-  Le refus d'un double crédit est couvert par les tests unitaires de `btcf-chain`.
-- Pas encore écrits : le démon validateur (`crates/btcf-validator`), l'enveloppe de transactions de la chaîne
-  (signatures, transferts de jetons), `docs/THREAT_MODEL.md`. Pas de slashing en v0 (SPEC §7).
+Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isolé
+(`crates/btcf-bitcoin/install-bitcoin.sh`) ; sans `bitcoind`, ils affichent SKIP.
 
 ## Licence
 

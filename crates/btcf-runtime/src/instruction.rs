@@ -56,6 +56,15 @@ pub enum BankInstruction {
     /// One validator's attestation that redemption `id` was paid by Bitcoin transaction `btc_txid`;
     /// settles it at quorum. Accounts: `[validator (signer)]`.
     AttestSettle { id: u64, btc_txid: [u8; 32] },
+    /// Lock the BTCf that covers one bitcoin. No signing key yet. Accounts: `[account (signer, writable)]`.
+    Join,
+    /// Give the Bitcoin key for the reserve multisig. Only once the account may vote. Accounts: `[account (signer)]`.
+    /// 33 bytes, compressed. A `Vec` because serde does not derive arrays above 32.
+    DeclareSigner { key: Vec<u8> },
+    /// Compare a block hash during the verification window. Accounts: `[account (signer)]`.
+    Check { hash: [u8; 32] },
+    /// Stop validating and unlock the bond. Accounts: `[account (signer, writable)]`.
+    Leave,
 }
 
 impl BankInstruction {
@@ -167,6 +176,22 @@ pub fn attest_deposit(recipient: &Pubkey, txid: [u8; 32], vout: u32, sats: u64, 
         BankInstruction::AttestDeposit { txid, vout, sats },
         vec![AccountMeta::new(*recipient, false), AccountMeta::new_readonly(*validator, true)],
     )
+}
+
+pub fn join(account: &Pubkey) -> Instruction {
+    bank(BankInstruction::Join, vec![AccountMeta::new(*account, true)])
+}
+
+pub fn declare_signer(account: &Pubkey, key: [u8; 33]) -> Instruction {
+    bank(BankInstruction::DeclareSigner { key: key.to_vec() }, vec![AccountMeta::new_readonly(*account, true)])
+}
+
+pub fn check(account: &Pubkey, hash: [u8; 32]) -> Instruction {
+    bank(BankInstruction::Check { hash }, vec![AccountMeta::new_readonly(*account, true)])
+}
+
+pub fn leave(account: &Pubkey) -> Instruction {
+    bank(BankInstruction::Leave, vec![AccountMeta::new(*account, true)])
 }
 
 pub fn attest_settle(id: u64, btc_txid: [u8; 32], validator: &Pubkey) -> Instruction {

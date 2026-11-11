@@ -1,6 +1,7 @@
 target/
 node_modules/
-dist/
+/dist/
+apps/web/dist/
 .anchor/
 test-ledger/
 *.log

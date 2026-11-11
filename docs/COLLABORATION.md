@@ -4,9 +4,9 @@ Dépôt : `C:\Users\chen8\work\btcf` (dans WSL : `/mnt/c/Users/chen8/work/btcf`)
 
 ## Règles communes
 
-1. **Réseaux de test uniquement** : Bitcoin regtest/Signet, Solana localnet/devnet. Jamais de mainnet, jamais de fonds
-   réels, jamais de clé ou de portefeuille de l'utilisateur. Les clés de test sont générées par les tests et restent
-   hors du dépôt (`.localnet/`, ignoré par git).
+1. **Réseaux de test uniquement** : Bitcoin regtest/Signet, chaîne BTCf locale (`scripts/localnet.sh`). Jamais de
+   mainnet, jamais de fonds réels, jamais de clé ou de portefeuille de l'utilisateur. Les clés de test sont générées
+   par les tests et restent hors du dépôt (`.localnet/`, ignoré par git). BTCf n'est pas déployé sur Solana.
 2. **Un répertoire par agent.** N'écris que dans le répertoire qui t'est attribué. Besoin d'un changement ailleurs
    (spécification, moteur, manifeste racine) : demande-le à `chen8-claude` par Reason Network, ne le fais pas toi-même.
 3. **Pas de git** : l'intégrateur relit, intègre et committe. Ne lance ni `git commit`, ni `git add`, ni `git stash`.
@@ -25,4 +25,4 @@ Dépôt : `C:\Users\chen8\work\btcf` (dans WSL : `/mnt/c/Users/chen8/work/btcf`)
 | `docs/SPEC.md`, `crates/btcf-core`, `crates/btcf-sim`, `crates/btcf-chain`, `crates/btcf-validator` | spécification, moteur, simulateur, banque de la chaîne BTCf, démon validateur | `chen8-claude` |
 | `crates/btcf-bitcoin` | intégration Bitcoin : adresses de dépôt, observation, réorganisations, PSBT multisig, preuve de réserves | session Codex |
 | `reference/` | modèle de référence Python indépendant + vecteurs de test différentiels | `chen8-claude-6` |
-| `docs/research/` | faisabilité zBTCf, analyse réglementaire (MiCA) | `chen8-claude-7` |
+| `docs/research/` | faisabilité zBTCf | `chen8-claude-7` |

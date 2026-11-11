@@ -338,3 +338,41 @@ fn independent_attestations_credit_a_deposit_and_settle_a_redemption_at_quorum()
     let tx = c.tx(&[ix::attest_settle(id, [0xee; 32], &v[3].pubkey())], &[&v[3]]);
     assert!(c.run(&tx).is_err(), "a settled redemption cannot be attested again");
 }
+
+#[test]
+fn a_new_validator_locks_one_btc_and_cannot_give_a_signing_key_yet() {
+    let mut c = Chain::new(4);
+    let alice = Keypair::new_from_array([40; 32]);
+    c.deposit(&alice.pubkey(), 2 * UNIT);
+    let tx = c.tx(&[ix::join(&alice.pubkey())], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.rt.bank().candidates().contains_key(&alice.pubkey()));
+    assert!(!c.rt.bank().validators().contains_key(&alice.pubkey()));
+    let tx = c.tx(&[ix::declare_signer(&alice.pubkey(), [2u8; 33])], &[&alice]);
+    assert!(c.run(&tx).unwrap().status.is_err());
+    let balance = c.rt.account(&alice.pubkey()).btcf;
+    let bob = c.validators[0].insecure_clone();
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), balance)], &[&alice]);
+    assert!(c.run(&tx).unwrap().status.is_err(), "the bond stays locked");
+    let tx = c.tx(&[ix::leave(&alice.pubkey())], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.rt.bank().candidates().is_empty());
+}
+
+#[test]
+fn a_probation_check_accepts_a_recent_block_and_rejects_a_fake_one() {
+    let mut c = Chain::new(4);
+    let alice = Keypair::new_from_array([41; 32]);
+    c.deposit(&alice.pubkey(), 2 * UNIT);
+    c.now = T0;
+    let join = c.tx(&[ix::join(&alice.pubkey())], &[&alice]);
+    assert_eq!(c.run(&join).unwrap().status, Ok(()));
+    c.now = T0 + 6 * EPOCH_SECONDS + 10;
+    let tip = c.rt.latest_blockhash().to_bytes();
+    let good = c.tx(&[ix::check(&alice.pubkey(), tip)], &[&alice]);
+    assert_eq!(c.run(&good).unwrap().status, Ok(()));
+    let bad = c.tx(&[ix::check(&alice.pubkey(), [9u8; 32])], &[&alice]);
+    assert_eq!(c.run(&bad).unwrap().status, Ok(()));
+    let score = c.rt.bank().candidates()[&alice.pubkey()];
+    assert_eq!((score.hits, score.misses), (1, 1));
+}
