@@ -1,0 +1,684 @@
+//! BTCf chain runtime: executes Solana-format transactions against the BTCf state.
+//!
+//! The chain reuses Solana's account model and wire format (32-byte ed25519 addresses, legacy
+//! `Transaction`/`Message`, recent-blockhash replay protection, per-signature fees) but has exactly
+//! two built-in programs ([`instruction::TOKEN_PROGRAM`], [`instruction::BANK_PROGRAM`]) and no program
+//! loader. The only assets are BTCf and sBTCf, held as native balances; fees are paid in BTCf.
+//!
+//! Determinism: every validator executes the same transactions in block order and must reach the
+//! same [`Runtime::state_hash`]. Nothing here reads a clock or a random source: time is the block
+//! timestamp chosen by the producer and checked by the consensus layer.
+
+#![forbid(unsafe_code)]
+
+pub mod instruction;
+
+use std::collections::{BTreeMap, VecDeque};
+
+use btcf_chain::{Bank, OutPoint};
+use btcf_core::Params;
+use instruction::{BankInstruction, TokenInstruction, BANK_PROGRAM, TOKEN_PROGRAM};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+pub use solana_hash::Hash;
+pub use solana_keypair::Keypair;
+pub use solana_pubkey::Pubkey;
+pub use solana_signature::Signature;
+pub use solana_signer::Signer;
+pub use solana_transaction::Transaction;
+
+/// Largest serialized transaction accepted (Solana's packet payload).
+pub const MAX_TX_SIZE: usize = 1232;
+/// A transaction must reference one of the last `MAX_RECENT_BLOCKHASHES` block hashes.
+pub const MAX_RECENT_BLOCKHASHES: usize = 150;
+/// Longest Bitcoin output script a redemption may designate.
+pub const MAX_SCRIPT_LEN: usize = 80;
+
+/// Native balances of an account. Accounts exist implicitly; an all-zero account is not stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    /// BTCf, in fsat (1e-8 BTCf).
+    pub btcf: u64,
+    /// sBTCf staking-pool shares.
+    pub sbtcf: u64,
+}
+
+/// A redemption waiting for its Bitcoin payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemRecord {
+    pub owner: Pubkey,
+    pub payout_sats: u64,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Chain parameters fixed at genesis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Genesis {
+    pub genesis_ts: i64,
+    pub params: GenesisParams,
+    pub validators: Vec<Pubkey>,
+    /// Network fee, in fsat per signature, paid by the fee payer (first signer).
+    pub fee_per_signature: u64,
+}
+
+/// Serializable mirror of [`btcf_core::Params`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisParams {
+    pub mint_fee_bps: u16,
+    pub redeem_fee_bps: u16,
+    pub min_deposit_sats: u64,
+    pub min_redeem_sats: u64,
+    pub min_stake: u64,
+    pub unbonding_seconds: i64,
+}
+
+impl From<GenesisParams> for Params {
+    fn from(p: GenesisParams) -> Self {
+        Params {
+            mint_fee_bps: p.mint_fee_bps,
+            redeem_fee_bps: p.redeem_fee_bps,
+            min_deposit_sats: p.min_deposit_sats,
+            min_redeem_sats: p.min_redeem_sats,
+            min_stake: p.min_stake,
+            unbonding_seconds: p.unbonding_seconds,
+        }
+    }
+}
+
+impl Default for GenesisParams {
+    fn default() -> Self {
+        let p = Params::default();
+        Self {
+            mint_fee_bps: p.mint_fee_bps,
+            redeem_fee_bps: p.redeem_fee_bps,
+            min_deposit_sats: p.min_deposit_sats,
+            min_redeem_sats: p.min_redeem_sats,
+            min_stake: p.min_stake,
+            unbonding_seconds: p.unbonding_seconds,
+        }
+    }
+}
+
+impl Genesis {
+    /// Hash identifying the chain; also the first recent blockhash.
+    pub fn hash(&self) -> Hash {
+        let bytes = bincode::serialize(self).expect("genesis encoding cannot fail");
+        Hash::new_from_array(Sha256::digest([b"btcf-genesis".as_slice(), &bytes].concat()).into())
+    }
+}
+
+/// Where and when a block is executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockContext {
+    pub slot: u64,
+    /// Unix seconds, chosen by the producer, checked by consensus (monotonic).
+    pub timestamp: i64,
+    /// The validator producing the block: it receives the network fees.
+    pub producer: Pubkey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxError {
+    TooLarge,
+    /// Signature count, account indices or header inconsistent with the message.
+    Malformed,
+    InvalidSignature,
+    BlockhashNotFound,
+    AlreadyProcessed,
+    /// Only the built-in token and bank programs exist.
+    UnknownProgram,
+    InvalidInstructionData,
+    MissingSigner,
+    /// An account that is modified is not writable in the message.
+    ReadonlyAccount,
+    InvalidAccounts,
+    /// The fee payer cannot pay the network fee: the transaction is not included.
+    InsufficientFundsForFee,
+    /// The owner account holds less BTCf or sBTCf than the instruction needs.
+    InsufficientBalance,
+    NotOwner,
+    InvalidScript,
+    /// Rejected by the bank or the monetary engine.
+    Bank(String),
+}
+
+impl From<btcf_chain::Error> for TxError {
+    fn from(e: btcf_chain::Error) -> Self {
+        TxError::Bank(match e {
+            btcf_chain::Error::Engine(e) => format!("{e:?}"),
+            e => format!("{e:?}"),
+        })
+    }
+}
+
+/// Result of an included transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub signature: Signature,
+    pub fee: u64,
+    /// `Err` means the instructions were rolled back; the fee was still charged.
+    pub status: Result<(), TxError>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runtime {
+    genesis_hash: Hash,
+    fee_per_signature: u64,
+    bank: Bank<Pubkey>,
+    accounts: BTreeMap<Pubkey, Account>,
+    redeems: BTreeMap<u64, RedeemRecord>,
+    ticket_owners: BTreeMap<u64, Pubkey>,
+    /// Recent block hashes, oldest first, with the signatures processed under each.
+    recent: VecDeque<(Hash, Vec<Signature>)>,
+    slot: u64,
+    timestamp: i64,
+}
+
+/// Accounts of the transaction being executed, with the message's signer/writable flags.
+struct Keys<'a> {
+    keys: &'a [Pubkey],
+    num_signers: usize,
+    num_readonly_signed: usize,
+    num_readonly_unsigned: usize,
+}
+
+impl Keys<'_> {
+    fn is_signer(&self, i: usize) -> bool {
+        i < self.num_signers
+    }
+
+    fn is_writable(&self, i: usize) -> bool {
+        if i < self.num_signers {
+            i < self.num_signers - self.num_readonly_signed
+        } else {
+            i < self.keys.len() - self.num_readonly_unsigned
+        }
+    }
+}
+
+/// One instruction with its accounts resolved.
+struct Ix<'a> {
+    keys: &'a Keys<'a>,
+    accounts: &'a [u8],
+}
+
+impl Ix<'_> {
+    fn key(&self, pos: usize) -> Result<Pubkey, TxError> {
+        let i = *self.accounts.get(pos).ok_or(TxError::InvalidAccounts)? as usize;
+        Ok(self.keys.keys[i])
+    }
+
+    fn index(&self, pos: usize) -> Result<usize, TxError> {
+        Ok(*self.accounts.get(pos).ok_or(TxError::InvalidAccounts)? as usize)
+    }
+
+    fn signer(&self, pos: usize) -> Result<Pubkey, TxError> {
+        if !self.keys.is_signer(self.index(pos)?) {
+            return Err(TxError::MissingSigner);
+        }
+        self.key(pos)
+    }
+
+    fn writable(&self, pos: usize) -> Result<Pubkey, TxError> {
+        if !self.keys.is_writable(self.index(pos)?) {
+            return Err(TxError::ReadonlyAccount);
+        }
+        self.key(pos)
+    }
+
+    fn writable_signer(&self, pos: usize) -> Result<Pubkey, TxError> {
+        self.signer(pos)?;
+        self.writable(pos)
+    }
+
+    /// Attesters: every account from `pos` on, each of which must have signed the transaction.
+    fn attesters(&self, from: usize) -> Result<Vec<Pubkey>, TxError> {
+        (from..self.accounts.len()).map(|p| self.signer(p)).collect()
+    }
+
+    fn expect_len(&self, n: usize) -> Result<(), TxError> {
+        if self.accounts.len() == n {
+            Ok(())
+        } else {
+            Err(TxError::InvalidAccounts)
+        }
+    }
+}
+
+impl Runtime {
+    pub fn new(genesis: &Genesis) -> Result<Self, TxError> {
+        let bank = Bank::new(genesis.genesis_ts, genesis.params.into(), &genesis.validators)?;
+        let genesis_hash = genesis.hash();
+        Ok(Self {
+            genesis_hash,
+            fee_per_signature: genesis.fee_per_signature,
+            bank,
+            accounts: BTreeMap::new(),
+            redeems: BTreeMap::new(),
+            ticket_owners: BTreeMap::new(),
+            recent: VecDeque::from([(genesis_hash, Vec::new())]),
+            slot: 0,
+            timestamp: genesis.genesis_ts,
+        })
+    }
+
+    // ---------------------------------------------------------------- read access
+
+    pub fn genesis_hash(&self) -> Hash {
+        self.genesis_hash
+    }
+
+    pub fn bank(&self) -> &Bank<Pubkey> {
+        &self.bank
+    }
+
+    pub fn account(&self, key: &Pubkey) -> Account {
+        self.accounts.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn accounts(&self) -> &BTreeMap<Pubkey, Account> {
+        &self.accounts
+    }
+
+    pub fn redeems(&self) -> &BTreeMap<u64, RedeemRecord> {
+        &self.redeems
+    }
+
+    pub fn ticket_owners(&self) -> &BTreeMap<u64, Pubkey> {
+        &self.ticket_owners
+    }
+
+    pub fn fee_per_signature(&self) -> u64 {
+        self.fee_per_signature
+    }
+
+    /// The most recent block hash: the one new transactions should reference.
+    pub fn latest_blockhash(&self) -> Hash {
+        self.recent.back().expect("never empty").0
+    }
+
+    pub fn is_recent_blockhash(&self, hash: &Hash) -> bool {
+        self.recent.iter().any(|(h, _)| h == hash)
+    }
+
+    pub fn slot(&self) -> u64 {
+        self.slot
+    }
+
+    pub fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+
+    /// Network fee a transaction will pay (0 for federation/system transactions).
+    pub fn fee_for(&self, tx: &Transaction) -> u64 {
+        match decode(tx) {
+            Ok(ixs) if is_system(&ixs) => 0,
+            _ => self.fee_per_signature.saturating_mul(tx.signatures.len() as u64),
+        }
+    }
+
+    // ---------------------------------------------------------------- execution
+
+    /// Executes `tx` in block `ctx`. `Err` means the transaction is **rejected**: the state is
+    /// unchanged and the transaction must not be included in a block. `Ok` means it is included;
+    /// its instructions either all applied or were all rolled back (the fee is charged either way).
+    pub fn process(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        let size = bincode::serialized_size(tx).map_err(|_| TxError::Malformed)?;
+        if size as usize > MAX_TX_SIZE {
+            return Err(TxError::TooLarge);
+        }
+        let header = &tx.message.header;
+        let keys = &tx.message.account_keys;
+        let num_signers = header.num_required_signatures as usize;
+        if num_signers == 0
+            || tx.signatures.len() != num_signers
+            || keys.len() < num_signers
+            || header.num_readonly_signed_accounts as usize >= num_signers
+            || header.num_readonly_unsigned_accounts as usize > keys.len() - num_signers
+            || tx.message.has_duplicates()
+        {
+            return Err(TxError::Malformed);
+        }
+        for ix in &tx.message.instructions {
+            let program = keys.get(ix.program_id_index as usize).ok_or(TxError::Malformed)?;
+            if *program != TOKEN_PROGRAM && *program != BANK_PROGRAM {
+                return Err(TxError::UnknownProgram);
+            }
+            if ix.accounts.iter().any(|a| *a as usize >= keys.len()) {
+                return Err(TxError::Malformed);
+            }
+        }
+        let decoded = decode(tx)?;
+        if tx.verify().is_err() {
+            return Err(TxError::InvalidSignature);
+        }
+        let signature = tx.signatures[0];
+        let recent = self
+            .recent
+            .iter()
+            .position(|(h, _)| *h == tx.message.recent_blockhash)
+            .ok_or(TxError::BlockhashNotFound)?;
+        if self.recent.iter().any(|(_, sigs)| sigs.contains(&signature)) {
+            return Err(TxError::AlreadyProcessed);
+        }
+
+        let keys = Keys {
+            keys,
+            num_signers,
+            num_readonly_signed: header.num_readonly_signed_accounts as usize,
+            num_readonly_unsigned: header.num_readonly_unsigned_accounts as usize,
+        };
+        let system = is_system(&decoded);
+        let fee = if system { 0 } else { self.fee_per_signature.saturating_mul(num_signers as u64) };
+
+        let mut next = self.clone_for_tx();
+        if fee > 0 {
+            let payer = keys.keys[0];
+            if !keys.is_writable(0) || next.account(&payer).btcf < fee {
+                return Err(TxError::InsufficientFundsForFee);
+            }
+            next.debit(&payer, fee, 0)?;
+            next.bank.collect_fee(ctx.producer, fee).map_err(|_| TxError::InsufficientFundsForFee)?;
+        }
+        let after_fee = next.clone_for_tx();
+
+        let mut logs = Vec::new();
+        let mut status = Ok(());
+        for (ix, data) in tx.message.instructions.iter().zip(&decoded) {
+            let ix = Ix { keys: &keys, accounts: &ix.accounts };
+            if let Err(e) = next.execute(ctx, &ix, data, &mut logs) {
+                status = Err(e);
+                break;
+            }
+        }
+        if let Err(e) = status.clone() {
+            if system {
+                // Nobody paid for a failed federation transaction: drop it.
+                return Err(e);
+            }
+            next = after_fee;
+            logs.push(format!("failed: {e:?}"));
+        }
+        next.recent[recent].1.push(signature);
+        *self = next;
+        Ok(Receipt { signature, fee, status, logs })
+    }
+
+    /// Closes block `ctx` whose hash is `block_hash`: it becomes the latest recent blockhash.
+    pub fn seal(&mut self, ctx: &BlockContext, block_hash: Hash) {
+        self.slot = ctx.slot;
+        self.timestamp = self.timestamp.max(ctx.timestamp);
+        self.recent.push_back((block_hash, Vec::new()));
+        while self.recent.len() > MAX_RECENT_BLOCKHASHES {
+            self.recent.pop_front();
+        }
+    }
+
+    fn clone_for_tx(&self) -> Self {
+        self.clone()
+    }
+
+    fn credit(&mut self, key: &Pubkey, btcf: u64, sbtcf: u64) -> Result<(), TxError> {
+        let a = self.accounts.entry(*key).or_default();
+        a.btcf = a.btcf.checked_add(btcf).ok_or(TxError::Bank("Overflow".into()))?;
+        a.sbtcf = a.sbtcf.checked_add(sbtcf).ok_or(TxError::Bank("Overflow".into()))?;
+        Ok(())
+    }
+
+    fn debit(&mut self, key: &Pubkey, btcf: u64, sbtcf: u64) -> Result<(), TxError> {
+        let a = self.accounts.get(key).copied().unwrap_or_default();
+        if a.btcf < btcf || a.sbtcf < sbtcf {
+            return Err(TxError::InsufficientBalance);
+        }
+        let a = Account { btcf: a.btcf - btcf, sbtcf: a.sbtcf - sbtcf };
+        if a == Account::default() {
+            self.accounts.remove(key);
+        } else {
+            self.accounts.insert(*key, a);
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &BlockContext, ix: &Ix, data: &Decoded, logs: &mut Vec<String>) -> Result<(), TxError> {
+        let now = ctx.timestamp;
+        match data {
+            Decoded::Token(TokenInstruction::Transfer { amount }) => {
+                ix.expect_len(2)?;
+                let (from, to) = (ix.writable_signer(0)?, ix.writable(1)?);
+                self.debit(&from, *amount, 0)?;
+                self.credit(&to, *amount, 0)?;
+            }
+            Decoded::Token(TokenInstruction::TransferShares { amount }) => {
+                ix.expect_len(2)?;
+                let (from, to) = (ix.writable_signer(0)?, ix.writable(1)?);
+                self.debit(&from, 0, *amount)?;
+                self.credit(&to, 0, *amount)?;
+            }
+            Decoded::Bank(b) => match b {
+                BankInstruction::Deposit { txid, vout, sats } => {
+                    let recipient = ix.writable(0)?;
+                    let by = ix.attesters(1)?;
+                    let r = self.bank.deposit(now, OutPoint { txid: *txid, vout: *vout }, *sats, &by)?;
+                    self.credit(&recipient, r.minted, 0)?;
+                    logs.push(format!("deposit {sats} sats -> {} fsat (fee {} sats)", r.minted, r.fee_sats));
+                }
+                BankInstruction::RequestRedeem { amount, min_sats_out, script_pubkey } => {
+                    ix.expect_len(1)?;
+                    let owner = ix.writable_signer(0)?;
+                    if script_pubkey.is_empty() || script_pubkey.len() > MAX_SCRIPT_LEN {
+                        return Err(TxError::InvalidScript);
+                    }
+                    if self.account(&owner).btcf < *amount {
+                        return Err(TxError::InsufficientBalance);
+                    }
+                    let (id, r) = self.bank.request_redeem(now, *amount, *min_sats_out)?;
+                    self.debit(&owner, *amount, 0)?;
+                    self.redeems.insert(
+                        id,
+                        RedeemRecord { owner, payout_sats: r.payout_sats, script_pubkey: script_pubkey.clone() },
+                    );
+                    logs.push(format!("redeem #{id}: {amount} fsat -> {} sats (fee {} sats)", r.payout_sats, r.fee_sats));
+                }
+                BankInstruction::SettleRedeem { id, btc_txid } => {
+                    let by = ix.attesters(0)?;
+                    let payout = self.bank.settle_redeem(*id, &by)?;
+                    self.redeems.remove(id);
+                    logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", hex(btc_txid)));
+                }
+                BankInstruction::RefundRedeem { id } => {
+                    let owner = ix.writable(0)?;
+                    let by = ix.attesters(1)?;
+                    match self.redeems.get(id) {
+                        Some(r) if r.owner != owner => return Err(TxError::NotOwner),
+                        _ => {}
+                    }
+                    let (minted, payout) = self.bank.refund_redeem(now, *id, &by)?;
+                    self.redeems.remove(id);
+                    self.credit(&owner, minted, 0)?;
+                    logs.push(format!("redeem #{id} refunded: {payout} sats -> {minted} fsat"));
+                }
+                BankInstruction::Stake { amount, min_shares_out } => {
+                    ix.expect_len(1)?;
+                    let owner = ix.writable_signer(0)?;
+                    if self.account(&owner).btcf < *amount {
+                        return Err(TxError::InsufficientBalance);
+                    }
+                    let shares = self.bank.stake(now, *amount, *min_shares_out)?;
+                    self.debit(&owner, *amount, 0)?;
+                    self.credit(&owner, 0, shares)?;
+                    logs.push(format!("stake {amount} fsat -> {shares} sBTCf"));
+                }
+                BankInstruction::RequestUnstake { shares, min_assets_out } => {
+                    ix.expect_len(1)?;
+                    let owner = ix.writable_signer(0)?;
+                    if self.account(&owner).sbtcf < *shares {
+                        return Err(TxError::InsufficientBalance);
+                    }
+                    let (id, r) = self.bank.request_unstake(now, *shares, *min_assets_out)?;
+                    self.debit(&owner, 0, *shares)?;
+                    self.ticket_owners.insert(id, owner);
+                    logs.push(format!("unstake ticket #{id}: {} fsat unlocked at {}", r.assets, r.unlock_ts));
+                }
+                BankInstruction::ClaimUnstake { ticket } => {
+                    ix.expect_len(1)?;
+                    let owner = ix.writable_signer(0)?;
+                    match self.ticket_owners.get(ticket) {
+                        Some(o) if *o != owner => return Err(TxError::NotOwner),
+                        _ => {}
+                    }
+                    let amount = self.bank.claim_unstake(now, *ticket)?;
+                    self.ticket_owners.remove(ticket);
+                    self.credit(&owner, amount, 0)?;
+                    logs.push(format!("ticket #{ticket} claimed: {amount} fsat"));
+                }
+                BankInstruction::ClaimValidatorRewards => {
+                    ix.expect_len(1)?;
+                    let validator = ix.writable_signer(0)?;
+                    let amount = self.bank.claim_validator(validator)?;
+                    self.credit(&validator, amount, 0)?;
+                    logs.push(format!("validator rewards claimed: {amount} fsat"));
+                }
+                BankInstruction::AdvanceEpoch => {
+                    ix.expect_len(0)?;
+                    let o = self.bank.advance_epoch(now)?;
+                    logs.push(format!(
+                        "epoch {} closed: emission {} fsat (validators {}, stakers {})",
+                        o.report.epoch, o.report.emission, o.report.validator_minted, o.report.staker_minted
+                    ));
+                }
+                BankInstruction::WriteDownReserve { sats } => {
+                    self.bank.write_down_reserve(*sats, &ix.attesters(0)?)?;
+                    logs.push(format!("reserve written down by {sats} sats"));
+                }
+                BankInstruction::WriteUpReserve { sats } => {
+                    self.bank.write_up_reserve(*sats, &ix.attesters(0)?)?;
+                    logs.push(format!("reserve written up by {sats} sats"));
+                }
+                BankInstruction::SetValidators { validators } => {
+                    self.bank.set_validators(validators, &ix.attesters(0)?)?;
+                    logs.push(format!("federation replaced: {} validators", validators.len()));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- integrity
+
+    /// Bank invariants plus the account ones: `Σ BTCf balances = liquid` (I2), `Σ sBTCf = Sh`,
+    /// and the runtime registries mirror the bank's.
+    pub fn check_invariants(&self) -> Result<(), TxError> {
+        self.bank.check_invariants()?;
+        let l = self.bank.ledger();
+        let btcf: u128 = self.accounts.values().map(|a| a.btcf as u128).sum();
+        let sbtcf: u128 = self.accounts.values().map(|a| a.sbtcf as u128).sum();
+        let liquid = l.liquid().map_err(|e| TxError::Bank(format!("{e:?}")))?;
+        let registries_match = self.redeems.len() == self.bank.redeems().len()
+            && self.redeems.iter().all(|(id, r)| self.bank.redeems().get(id) == Some(&r.payout_sats))
+            && self.ticket_owners.len() == self.bank.tickets().len()
+            && self.ticket_owners.keys().all(|id| self.bank.tickets().contains_key(id));
+        if btcf == liquid as u128 && sbtcf == l.pool_shares as u128 && registries_match {
+            Ok(())
+        } else {
+            Err(TxError::Bank("AccountingViolation".into()))
+        }
+    }
+
+    /// Commitment to the complete state, compared by validators after every block.
+    pub fn state_hash(&self) -> Hash {
+        let mut h = Sha256::new();
+        h.update(b"btcf-state-v1");
+        h.update(self.genesis_hash.as_ref());
+        h.update(self.slot.to_le_bytes());
+        h.update(self.timestamp.to_le_bytes());
+        let l = self.bank.ledger();
+        for x in [
+            l.reserve_total,
+            l.reserve_committed,
+            l.supply,
+            l.pool_assets,
+            l.pool_shares,
+            l.unvested_rewards,
+            l.unbonding_total,
+            l.validator_unclaimed,
+            l.epoch,
+        ] {
+            h.update(x.to_le_bytes());
+        }
+        for t in [l.vest_last_ts, l.vest_end_ts, l.epoch_start_ts, l.last_accrual_ts] {
+            h.update(t.to_le_bytes());
+        }
+        h.update(l.acc_supply_seconds.to_le_bytes());
+        h.update(self.bank.next_redeem_id().to_le_bytes());
+        h.update(self.bank.next_ticket_id().to_le_bytes());
+        section(&mut h, b"validators", self.bank.validators().iter().map(|(k, p)| [k.as_ref(), &p.to_le_bytes()].concat()));
+        section(&mut h, b"balances", self.bank.validator_balances().iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
+        section(&mut h, b"tickets", self.bank.tickets().iter().map(|(id, t)| {
+            [id.to_le_bytes(), t.assets.to_le_bytes(), t.unlock_ts.to_le_bytes()].concat()
+        }));
+        section(&mut h, b"credited", self.bank.credited().map(|o| [o.txid.as_slice(), &o.vout.to_le_bytes()].concat()));
+        section(&mut h, b"accounts", self.accounts.iter().map(|(k, a)| {
+            [k.as_ref(), &a.btcf.to_le_bytes(), &a.sbtcf.to_le_bytes()].concat()
+        }));
+        section(&mut h, b"redeems", self.redeems.iter().map(|(id, r)| {
+            [&id.to_le_bytes(), r.owner.as_ref(), &r.payout_sats.to_le_bytes(), &(r.script_pubkey.len() as u64).to_le_bytes(), &r.script_pubkey].concat()
+        }));
+        section(&mut h, b"ticket-owners", self.ticket_owners.iter().map(|(id, o)| [&id.to_le_bytes(), o.as_ref()].concat()));
+        section(&mut h, b"recent", self.recent.iter().map(|(b, sigs)| {
+            let mut v = b.as_ref().to_vec();
+            v.extend((sigs.len() as u64).to_le_bytes());
+            for s in sigs {
+                v.extend_from_slice(s.as_ref());
+            }
+            v
+        }));
+        Hash::new_from_array(h.finalize().into())
+    }
+}
+
+fn section(h: &mut Sha256, name: &[u8], items: impl Iterator<Item = Vec<u8>>) {
+    h.update(name);
+    let mut n = 0u64;
+    for item in items {
+        h.update((item.len() as u64).to_le_bytes());
+        h.update(&item);
+        n += 1;
+    }
+    h.update(n.to_le_bytes());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A decoded instruction of one of the two built-in programs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decoded {
+    Token(TokenInstruction),
+    Bank(BankInstruction),
+}
+
+fn decode(tx: &Transaction) -> Result<Vec<Decoded>, TxError> {
+    let keys = &tx.message.account_keys;
+    tx.message
+        .instructions
+        .iter()
+        .map(|ix| {
+            let program = keys.get(ix.program_id_index as usize).ok_or(TxError::Malformed)?;
+            let bad = |_| TxError::InvalidInstructionData;
+            if *program == TOKEN_PROGRAM {
+                Ok(Decoded::Token(bincode::deserialize(&ix.data).map_err(bad)?))
+            } else if *program == BANK_PROGRAM {
+                Ok(Decoded::Bank(bincode::deserialize(&ix.data).map_err(bad)?))
+            } else {
+                Err(TxError::UnknownProgram)
+            }
+        })
+        .collect()
+}
+
+/// A transaction is a system one when all its instructions are, and it has at least one.
+fn is_system(ixs: &[Decoded]) -> bool {
+    !ixs.is_empty() && ixs.iter().all(|d| matches!(d, Decoded::Bank(b) if b.is_system()))
+}

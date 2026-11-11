@@ -16,8 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use btcf_core::quorum::threshold;
 use btcf_core::{EpochReport, Ledger, Params, RedeemReceipt, UnstakeReceipt, MAX_VALIDATORS};
 
-/// Opaque validator identifier (the chain maps it to the validator's 32-byte account).
-pub type ValidatorId = u64;
+/// Validator identifiers: any ordered, copyable key (the chain uses the validator's 32-byte account,
+/// the differential tests use the reference model's `u64`).
+pub trait ValidatorId: Ord + Copy + core::fmt::Debug {}
+impl<T: Ord + Copy + core::fmt::Debug> ValidatorId for T {}
+
 pub type RedeemId = u64;
 pub type TicketId = u64;
 
@@ -65,12 +68,12 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 /// Outcome of an epoch transition, with the payouts attributed to validator identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpochOutcome {
+pub struct EpochOutcome<V> {
     pub report: EpochReport,
     /// Points used for the distribution, by validator (ascending id).
-    pub points: Vec<(ValidatorId, u64)>,
+    pub points: Vec<(V, u64)>,
     /// BTCf credited to each active validator (ascending id).
-    pub payouts: Vec<(ValidatorId, u64)>,
+    pub payouts: Vec<(V, u64)>,
 }
 
 fn overflow() -> Error {
@@ -78,12 +81,12 @@ fn overflow() -> Error {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bank {
+pub struct Bank<V = u64> {
     ledger: Ledger,
     /// Active federation and the points each member earned in the current epoch.
-    validators: BTreeMap<ValidatorId, u64>,
+    validators: BTreeMap<V, u64>,
     /// Unclaimed rewards of every validator ever active. Their sum is `V`.
-    balances: BTreeMap<ValidatorId, u64>,
+    balances: BTreeMap<V, u64>,
     redeems: BTreeMap<RedeemId, u64>,
     tickets: BTreeMap<TicketId, Ticket>,
     deposits: BTreeSet<OutPoint>,
@@ -91,8 +94,8 @@ pub struct Bank {
     next_ticket_id: TicketId,
 }
 
-impl Bank {
-    pub fn new(genesis_ts: i64, params: Params, validators: &[ValidatorId]) -> Result<Self> {
+impl<V: ValidatorId> Bank<V> {
+    pub fn new(genesis_ts: i64, params: Params, validators: &[V]) -> Result<Self> {
         let federation = federation(validators)?;
         let ledger = Ledger::new(genesis_ts, params)?;
         Ok(Self {
@@ -114,11 +117,11 @@ impl Bank {
     }
 
     /// Active federation with the points of the current epoch.
-    pub fn validators(&self) -> &BTreeMap<ValidatorId, u64> {
+    pub fn validators(&self) -> &BTreeMap<V, u64> {
         &self.validators
     }
 
-    pub fn validator_balances(&self) -> &BTreeMap<ValidatorId, u64> {
+    pub fn validator_balances(&self) -> &BTreeMap<V, u64> {
         &self.balances
     }
 
@@ -132,6 +135,11 @@ impl Bank {
 
     pub fn is_credited(&self, outpoint: &OutPoint) -> bool {
         self.deposits.contains(outpoint)
+    }
+
+    /// Every Bitcoin output credited so far, in ascending order.
+    pub fn credited(&self) -> impl Iterator<Item = &OutPoint> {
+        self.deposits.iter()
     }
 
     pub fn next_redeem_id(&self) -> RedeemId {
@@ -165,7 +173,7 @@ impl Bank {
     // ---------------------------------------------------------------- quorum
 
     /// Checks, in this order: duplicates, membership, threshold.
-    fn attest(&self, attesters: &[ValidatorId]) -> Result<()> {
+    fn attest(&self, attesters: &[V]) -> Result<()> {
         for (i, a) in attesters.iter().enumerate() {
             if attesters[..i].contains(a) {
                 return Err(Error::DuplicateAttester);
@@ -183,7 +191,7 @@ impl Bank {
     }
 
     /// Points after awarding one to each attester of an executed operation (SPEC §7).
-    fn awarded(&self, attesters: &[ValidatorId]) -> Result<BTreeMap<ValidatorId, u64>> {
+    fn awarded(&self, attesters: &[V]) -> Result<BTreeMap<V, u64>> {
         let mut points = self.validators.clone();
         for a in attesters {
             let p = points.get_mut(a).ok_or(Error::UnknownValidator)?;
@@ -208,7 +216,7 @@ impl Bank {
         now: i64,
         outpoint: OutPoint,
         sats: u64,
-        attesters: &[ValidatorId],
+        attesters: &[V],
     ) -> Result<btcf_core::MintReceipt> {
         self.attest(attesters)?;
         if self.deposits.contains(&outpoint) {
@@ -241,7 +249,7 @@ impl Bank {
     }
 
     /// The Bitcoin settlement cannot happen: the claim is converted back into BTCf. No points.
-    pub fn refund_redeem(&mut self, now: i64, id: RedeemId, attesters: &[ValidatorId]) -> Result<(u64, u64)> {
+    pub fn refund_redeem(&mut self, now: i64, id: RedeemId, attesters: &[V]) -> Result<(u64, u64)> {
         self.attest(attesters)?;
         let payout = *self.redeems.get(&id).ok_or(Error::UnknownRedeem)?;
         let mut ledger = self.ledger;
@@ -277,7 +285,7 @@ impl Bank {
     // ---------------------------------------------------------------- operations that do not touch the state
 
     /// The Bitcoin payment of a redemption is confirmed. Returns the sats that left the reserve.
-    pub fn settle_redeem(&mut self, id: RedeemId, attesters: &[ValidatorId]) -> Result<u64> {
+    pub fn settle_redeem(&mut self, id: RedeemId, attesters: &[V]) -> Result<u64> {
         self.attest(attesters)?;
         let payout = *self.redeems.get(&id).ok_or(Error::UnknownRedeem)?;
         let mut ledger = self.ledger;
@@ -300,7 +308,7 @@ impl Bank {
     }
 
     /// A validator, active or retired, withdraws its whole reward balance.
-    pub fn claim_validator(&mut self, validator: ValidatorId) -> Result<u64> {
+    pub fn claim_validator(&mut self, validator: V) -> Result<u64> {
         let amount = *self.balances.get(&validator).ok_or(Error::UnknownValidator)?;
         if amount == 0 {
             return Err(Error::NothingToClaim);
@@ -312,7 +320,21 @@ impl Bank {
         Ok(amount)
     }
 
-    pub fn write_down_reserve(&mut self, sats: u64, attesters: &[ValidatorId]) -> Result<()> {
+    /// Credits a transaction fee paid in liquid BTCf to the block producer (an active validator).
+    pub fn collect_fee(&mut self, producer: V, amount: u64) -> Result<()> {
+        if !self.validators.contains_key(&producer) {
+            return Err(Error::UnknownValidator);
+        }
+        let balance = self.balances.get(&producer).copied().unwrap_or(0);
+        let balance = balance.checked_add(amount).ok_or_else(overflow)?;
+        let mut ledger = self.ledger;
+        ledger.collect_fee(amount)?;
+        self.ledger = ledger;
+        self.balances.insert(producer, balance);
+        Ok(())
+    }
+
+    pub fn write_down_reserve(&mut self, sats: u64, attesters: &[V]) -> Result<()> {
         self.attest(attesters)?;
         let mut ledger = self.ledger;
         ledger.write_down_reserve(sats)?;
@@ -322,7 +344,7 @@ impl Bank {
         Ok(())
     }
 
-    pub fn write_up_reserve(&mut self, sats: u64, attesters: &[ValidatorId]) -> Result<()> {
+    pub fn write_up_reserve(&mut self, sats: u64, attesters: &[V]) -> Result<()> {
         self.attest(attesters)?;
         let mut ledger = self.ledger;
         ledger.write_up_reserve(sats)?;
@@ -334,7 +356,7 @@ impl Bank {
 
     /// Governance: replaces the active federation. Attesters earn their point first; kept members
     /// keep their points, new ones start at 0, removed ones lose theirs (their balance stays claimable).
-    pub fn set_validators(&mut self, validators: &[ValidatorId], attesters: &[ValidatorId]) -> Result<()> {
+    pub fn set_validators(&mut self, validators: &[V], attesters: &[V]) -> Result<()> {
         self.attest(attesters)?;
         let proposed = federation(validators)?;
         let points = self.awarded(attesters)?;
@@ -351,8 +373,8 @@ impl Bank {
     // ---------------------------------------------------------------- emission
 
     /// Closes the current epoch (permissionless, one per call) and credits validator payouts.
-    pub fn advance_epoch(&mut self, now: i64) -> Result<EpochOutcome> {
-        let points: Vec<(ValidatorId, u64)> = self.validators.iter().map(|(v, p)| (*v, *p)).collect();
+    pub fn advance_epoch(&mut self, now: i64) -> Result<EpochOutcome<V>> {
+        let points: Vec<(V, u64)> = self.validators.iter().map(|(v, p)| (*v, *p)).collect();
         let weights: Vec<u64> = points.iter().map(|(_, p)| *p).collect();
         let mut ledger = self.ledger;
         let report = ledger.advance_epoch(now, &weights)?;
@@ -374,7 +396,7 @@ impl Bank {
 }
 
 /// A federation: at most `MAX_VALIDATORS` distinct members, all starting with 0 points.
-fn federation(validators: &[ValidatorId]) -> Result<BTreeMap<ValidatorId, u64>> {
+fn federation<V: ValidatorId>(validators: &[V]) -> Result<BTreeMap<V, u64>> {
     if validators.len() > MAX_VALIDATORS {
         return Err(btcf_core::Error::TooManyValidators.into());
     }
@@ -427,7 +449,7 @@ mod tests {
         assert_eq!(b.deposit(T0, outpoint(1), UNIT, &[1, 1, 9]), Err(Error::DuplicateAttester));
         assert_eq!(b.deposit(T0, outpoint(1), UNIT, &[1, 9]), Err(Error::UnknownValidator));
         assert_eq!(b.deposit(T0, outpoint(1), UNIT, &[1, 2]), Err(Error::QuorumNotReached));
-        let mut empty = Bank::new(T0, Params::default(), &[]).unwrap();
+        let mut empty: Bank = Bank::new(T0, Params::default(), &[]).unwrap();
         assert_eq!(empty.write_up_reserve(1, &[]), Err(Error::QuorumNotReached));
     }
 

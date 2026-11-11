@@ -1,0 +1,298 @@
+//! Runtime behaviour with real signed Solana transactions.
+
+use btcf_core::{EPOCH_SECONDS, UNIT};
+use btcf_runtime::instruction::{self as ix, BANK_PROGRAM};
+use btcf_runtime::*;
+use solana_instruction::{AccountMeta, Instruction};
+
+const T0: i64 = 1_800_000_000;
+
+struct Chain {
+    rt: Runtime,
+    validators: Vec<Keypair>,
+    slot: u64,
+    now: i64,
+    deposits: u32,
+}
+
+impl Chain {
+    fn new(n: usize) -> Self {
+        let validators: Vec<Keypair> = (0..n).map(|i| Keypair::new_from_array([i as u8 + 1; 32])).collect();
+        let genesis = Genesis {
+            genesis_ts: T0,
+            params: GenesisParams::default(),
+            validators: validators.iter().map(|k| k.pubkey()).collect(),
+            fee_per_signature: 5,
+        };
+        Self { rt: Runtime::new(&genesis).unwrap(), validators, slot: 0, now: T0, deposits: 0 }
+    }
+
+    fn ctx(&self) -> BlockContext {
+        let producer = self.validators[(self.slot as usize) % self.validators.len()].pubkey();
+        BlockContext { slot: self.slot + 1, timestamp: self.now, producer }
+    }
+
+    fn tx(&self, ixs: &[Instruction], signers: &[&Keypair]) -> Transaction {
+        Transaction::new_signed_with_payer(ixs, Some(&signers[0].pubkey()), signers, self.rt.latest_blockhash())
+    }
+
+    /// Processes `tx` in its own block, then seals the block.
+    fn run(&mut self, tx: &Transaction) -> Result<Receipt, TxError> {
+        let ctx = self.ctx();
+        let r = self.rt.process(&ctx, tx);
+        self.rt.check_invariants().unwrap();
+        self.seal(ctx);
+        r
+    }
+
+    fn seal(&mut self, ctx: BlockContext) {
+        self.slot += 1;
+        let hash = Hash::new_from_array([(self.slot % 251) as u8; 32]);
+        let mut h = self.rt.state_hash().to_bytes();
+        h[0] ^= hash.to_bytes()[0];
+        self.rt.seal(&ctx, Hash::new_from_array(h));
+    }
+
+    /// The first `n` validators (owned copies, so the chain stays mutable while they sign).
+    fn first(&self, n: usize) -> Vec<Keypair> {
+        self.validators.iter().take(n).map(|k| k.insecure_clone()).collect()
+    }
+
+    fn quorum(&self) -> Vec<Keypair> {
+        self.first(2 * self.validators.len() / 3 + 1)
+    }
+
+    fn deposit(&mut self, to: &Pubkey, sats: u64) -> Receipt {
+        self.deposits += 1;
+        let mut txid = [0u8; 32];
+        txid[..4].copy_from_slice(&self.deposits.to_le_bytes());
+        let q = self.quorum();
+        let tx = self.tx(&[ix::deposit(to, txid, 0, sats, &keys(&q))], &refs(&q));
+        self.run(&tx).unwrap()
+    }
+}
+
+fn keys(k: &[Keypair]) -> Vec<Pubkey> {
+    k.iter().map(|k| k.pubkey()).collect()
+}
+
+fn refs(k: &[Keypair]) -> Vec<&Keypair> {
+    k.iter().collect()
+}
+
+#[test]
+fn a_transfer_pays_its_fee_in_btcf_to_the_block_producer() {
+    let mut c = Chain::new(4);
+    let (alice, bob) = (Keypair::new_from_array([50; 32]), Keypair::new_from_array([51; 32]));
+    c.deposit(&alice.pubkey(), UNIT);
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, UNIT);
+
+    let producer = c.ctx().producer;
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice]);
+    let r = c.run(&tx).unwrap();
+    assert_eq!(r.status, Ok(()));
+    assert_eq!(r.fee, 5);
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, UNIT - 1_000 - 5);
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 1_000);
+    assert_eq!(c.rt.bank().validator_balances()[&producer], 5);
+    // The fee moved liquid BTCf to the producer: the supply did not change.
+    assert_eq!(c.rt.bank().ledger().supply, UNIT);
+}
+
+#[test]
+fn a_sponsor_can_pay_the_fee_so_the_sender_needs_nothing_else() {
+    let mut c = Chain::new(4);
+    let (sponsor, alice, bob) =
+        (Keypair::new_from_array([60; 32]), Keypair::new_from_array([61; 32]), Keypair::new_from_array([62; 32]));
+    c.deposit(&sponsor.pubkey(), UNIT);
+    c.deposit(&alice.pubkey(), 20_000);
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 20_000)], &[&sponsor, &alice]);
+    let r = c.run(&tx).unwrap();
+    assert_eq!((r.status, r.fee), (Ok(()), 10));
+    assert_eq!(c.rt.account(&alice.pubkey()), Account::default());
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 20_000);
+    assert_eq!(c.rt.account(&sponsor.pubkey()).btcf, UNIT - 10);
+}
+
+#[test]
+fn only_the_two_builtin_programs_exist() {
+    let mut c = Chain::new(4);
+    let alice = Keypair::new_from_array([70; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    // A would-be SPL token program, or any deployed program: refused, not even included.
+    let foreign = Instruction::new_with_bytes(Pubkey::new_from_array([9; 32]), &[0], vec![AccountMeta::new(alice.pubkey(), true)]);
+    let tx = c.tx(&[foreign], &[&alice]);
+    assert_eq!(c.run(&tx), Err(TxError::UnknownProgram));
+    // Garbage for a built-in program.
+    let garbage = Instruction::new_with_bytes(BANK_PROGRAM, &[0xff; 3], vec![]);
+    let tx = c.tx(&[garbage], &[&alice]);
+    assert_eq!(c.run(&tx), Err(TxError::InvalidInstructionData));
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, UNIT);
+}
+
+#[test]
+fn signatures_blockhashes_and_replays_are_checked() {
+    let mut c = Chain::new(4);
+    let (alice, bob) = (Keypair::new_from_array([80; 32]), Keypair::new_from_array([81; 32]));
+    c.deposit(&alice.pubkey(), UNIT);
+
+    let mut forged = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 500)], &[&alice]);
+    forged.signatures[0] = Signature::from([7u8; 64]);
+    assert_eq!(c.run(&forged), Err(TxError::InvalidSignature));
+
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 500)], &[&alice]);
+    c.run(&tx).unwrap();
+    assert_eq!(c.run(&tx), Err(TxError::AlreadyProcessed));
+
+    let stale = Transaction::new_signed_with_payer(
+        &[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1)],
+        Some(&alice.pubkey()),
+        &[&alice],
+        Hash::new_from_array([42; 32]),
+    );
+    assert_eq!(c.run(&stale), Err(TxError::BlockhashNotFound));
+
+    // Bob signs a transfer out of Alice's account: Alice is not a signer.
+    let mut theft = Instruction::new_with_bytes(
+        ix::TOKEN_PROGRAM,
+        &bincode::serialize(&ix::TokenInstruction::Transfer { amount: 1 }).unwrap(),
+        vec![AccountMeta::new(alice.pubkey(), false), AccountMeta::new(bob.pubkey(), true)],
+    );
+    let tx = c.tx(std::slice::from_ref(&theft), &[&bob]);
+    let r = c.run(&tx);
+    // Bob has 500 fsat: the fee is charged, the transfer fails.
+    assert_eq!(r.as_ref().map(|r| r.status.clone()), Ok(Err(TxError::MissingSigner)));
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 495);
+    // A read-only destination cannot be credited.
+    theft.accounts = vec![AccountMeta::new(bob.pubkey(), true), AccountMeta::new_readonly(alice.pubkey(), false)];
+    let tx = c.tx(&[theft], &[&bob]);
+    assert_eq!(c.run(&tx).map(|r| r.status), Ok(Err(TxError::ReadonlyAccount)));
+}
+
+#[test]
+fn an_account_without_btcf_cannot_pay_fees_and_is_not_included() {
+    let mut c = Chain::new(4);
+    let (poor, bob) = (Keypair::new_from_array([90; 32]), Keypair::new_from_array([91; 32]));
+    let tx = c.tx(&[ix::transfer(&poor.pubkey(), &bob.pubkey(), 0)], &[&poor]);
+    assert_eq!(c.run(&tx), Err(TxError::InsufficientFundsForFee));
+}
+
+#[test]
+fn deposits_need_a_quorum_of_signatures_and_are_credited_once() {
+    let mut c = Chain::new(4);
+    let alice = Keypair::new_from_array([100; 32]);
+    let two = c.first(2);
+    let tx = c.tx(&[ix::deposit(&alice.pubkey(), [1; 32], 0, UNIT, &keys(&two))], &refs(&two));
+    assert_eq!(c.run(&tx), Err(TxError::Bank("QuorumNotReached".into())));
+
+    // Listing a third attester who did not sign is not enough either.
+    let three = keys(&c.first(3));
+    let mut unsigned = Transaction::new_unsigned(solana_message::Message::new(
+        &[ix::deposit(&alice.pubkey(), [1; 32], 0, UNIT, &three)],
+        Some(&two[0].pubkey()),
+    ));
+    let _ = unsigned.try_partial_sign(&refs(&two), c.rt.latest_blockhash());
+    assert!(matches!(c.run(&unsigned), Err(TxError::InvalidSignature)));
+
+    let q = c.quorum();
+    let tx = c.tx(&[ix::deposit(&alice.pubkey(), [1; 32], 0, UNIT, &keys(&q))], &refs(&q));
+    assert_eq!(c.run(&tx).unwrap().fee, 0);
+    let again = c.tx(&[ix::deposit(&alice.pubkey(), [1; 32], 0, UNIT, &keys(&q))], &refs(&q));
+    assert_eq!(c.run(&again), Err(TxError::Bank("DuplicateDeposit".into())));
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, UNIT);
+}
+
+#[test]
+fn end_to_end_deposit_transfer_stake_emission_unstake_redeem() {
+    let mut c = Chain::new(4);
+    let (alice, bob) = (Keypair::new_from_array([110; 32]), Keypair::new_from_array([111; 32]));
+    c.deposit(&alice.pubkey(), 10 * UNIT);
+    c.deposit(&bob.pubkey(), 10 * UNIT);
+
+    let tx = c.tx(&[ix::stake(&alice.pubkey(), 5 * UNIT, 0)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let shares = c.rt.account(&alice.pubkey()).sbtcf;
+    assert_eq!(shares, 5 * UNIT);
+
+    // A month later the epoch must be advanced before anything that touches the state.
+    c.now = T0 + EPOCH_SECONDS;
+    let tx = c.tx(&[ix::transfer(&bob.pubkey(), &alice.pubkey(), 1)], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()), "plain transfers do not depend on the epoch");
+    let tx = c.tx(&[ix::stake(&bob.pubkey(), UNIT, 0)], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Err(TxError::Bank("EpochAdvanceRequired".into())));
+    let tx = c.tx(&[ix::advance_epoch()], &[&bob]);
+    let r = c.run(&tx).unwrap();
+    assert_eq!(r.fee, 0);
+    assert!(r.logs[0].starts_with("epoch 0 closed"), "{:?}", r.logs);
+    let ledger = *c.rt.bank().ledger();
+    assert!(ledger.validator_unclaimed > 0 && ledger.unvested_rewards > 0);
+
+    // Rewards vest over the next epoch; then Alice leaves with more than she staked.
+    c.now += EPOCH_SECONDS - 1;
+    let tx = c.tx(&[ix::request_unstake(&alice.pubkey(), shares, 0)], &[&alice]);
+    let r = c.run(&tx).unwrap();
+    assert_eq!(r.status, Ok(()));
+    let (ticket, owner) = c.rt.ticket_owners().iter().next().map(|(t, o)| (*t, *o)).unwrap();
+    assert_eq!(owner, alice.pubkey());
+    let tx = c.tx(&[ix::claim_unstake(&bob.pubkey(), ticket)], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Err(TxError::NotOwner));
+    c.now += 7 * 86_400;
+    c.now = c.now.min(T0 + 2 * EPOCH_SECONDS + EPOCH_SECONDS - 1);
+    let before = c.rt.account(&alice.pubkey()).btcf;
+    let tx = c.tx(&[ix::claim_unstake(&alice.pubkey(), ticket)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.rt.account(&alice.pubkey()).btcf - before > 5 * UNIT);
+
+    // Validators claim their share of the emission.
+    let v0 = c.validators[0].insecure_clone();
+    let tx = c.tx(&[ix::claim_validator_rewards(&v0.pubkey())], &[&v0]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.rt.account(&v0.pubkey()).btcf > 0);
+
+    // Bob redeems in the next epoch (which first has to be advanced); the federation settles on Bitcoin.
+    let tx = c.tx(&[ix::request_redeem(&bob.pubkey(), UNIT, 0, vec![0x51])], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Err(TxError::Bank("EpochAdvanceRequired".into())));
+    let tx = c.tx(&[ix::advance_epoch()], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let script = vec![0x00, 0x14, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+    let tx = c.tx(&[ix::request_redeem(&bob.pubkey(), UNIT, 0, script.clone())], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let (id, rec) = c.rt.redeems().iter().next().map(|(i, r)| (*i, r.clone())).unwrap();
+    assert_eq!((rec.owner, rec.script_pubkey.clone()), (bob.pubkey(), script));
+    assert!(rec.payout_sats < UNIT, "the emission diluted the coverage");
+    let q = c.quorum();
+    let tx = c.tx(&[ix::settle_redeem(id, [0xab; 32], &keys(&q))], &refs(&q));
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.rt.redeems().is_empty());
+    assert_eq!(c.rt.bank().ledger().reserve_total, 20 * UNIT - rec.payout_sats);
+}
+
+#[test]
+fn a_failed_instruction_rolls_back_the_whole_transaction_but_not_the_fee() {
+    let mut c = Chain::new(4);
+    let (alice, bob) = (Keypair::new_from_array([120; 32]), Keypair::new_from_array([121; 32]));
+    c.deposit(&alice.pubkey(), UNIT);
+    let tx = c.tx(
+        &[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000), ix::stake(&alice.pubkey(), 10 * UNIT, 0)],
+        &[&alice],
+    );
+    let r = c.run(&tx).unwrap();
+    assert_eq!(r.status, Err(TxError::InsufficientBalance));
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, UNIT - 5);
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 0);
+}
+
+#[test]
+fn the_state_hash_commits_to_every_balance() {
+    let mut a = Chain::new(4);
+    let alice = Keypair::new_from_array([130; 32]);
+    a.deposit(&alice.pubkey(), UNIT);
+    let mut b = Chain::new(4);
+    b.deposit(&alice.pubkey(), UNIT);
+    assert_eq!(a.rt.state_hash(), b.rt.state_hash());
+    let bob = Keypair::new_from_array([131; 32]);
+    let tx = a.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1)], &[&alice]);
+    let ctx = a.ctx();
+    a.rt.process(&ctx, &tx).unwrap();
+    assert_ne!(a.rt.state_hash(), b.rt.state_hash());
+}

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/btcf-core", "crates/btcf-sim", "crates/btcf-bitcoin", "crates/btcf-chain"]
+members = [
+    "crates/btcf-core",
+    "crates/btcf-sim",
+    "crates/btcf-bitcoin",
+    "crates/btcf-chain",
+    "crates/btcf-runtime",
+]
 # BTCf is its own chain. Solana is the execution model (accounts, atomic transactions, locks, slots),
 # not a network this repository deploys to.
 

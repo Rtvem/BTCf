@@ -448,6 +448,17 @@ impl Ledger {
         Ok(())
     }
 
+    /// A transaction fee of `amount` liquid BTCf is credited to the block producer's unclaimed
+    /// rewards. Supply-neutral (`S` unchanged, `liquid` → `V`): coverage `P` does not move.
+    /// Does not touch the state, so it stays possible while the epoch awaits its advance.
+    pub fn collect_fee(&mut self, amount: u64) -> Result<()> {
+        if amount > self.liquid()? {
+            return Err(Error::InsufficientLiquid);
+        }
+        self.validator_unclaimed = add(self.validator_unclaimed, amount)?;
+        Ok(())
+    }
+
     /// A validator withdraws `amount` of its minted rewards.
     pub fn claim_validator_rewards(&mut self, amount: u64) -> Result<()> {
         if amount > self.validator_unclaimed {
