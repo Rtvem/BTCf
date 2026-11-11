@@ -1,0 +1,336 @@
+mod common;
+use bitcoin::hashes::Hash;
+use btcf_bitcoin::{bitcoin::*, rpc::ChainSource, watcher::*, withdrawal::*, *};
+use proptest::prelude::*;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+struct Chain(RefCell<Vec<Block>>);
+impl Chain {
+    fn new() -> Self {
+        Self(RefCell::new(vec![
+            bitcoin::blockdata::constants::genesis_block(Network::Regtest),
+        ]))
+    }
+    fn push(&self, txs: Vec<Transaction>) {
+        let mut blocks = self.0.borrow_mut();
+        let prev = blocks.last().unwrap();
+        let mut header = prev.header;
+        header.prev_blockhash = prev.block_hash();
+        header.nonce = blocks.len() as u32;
+        header.time += 1;
+        let mut block = Block {
+            header,
+            txdata: txs,
+        };
+        if let Some(root) = block.compute_merkle_root() {
+            block.header.merkle_root = root;
+        }
+        blocks.push(block);
+    }
+}
+impl ChainSource for Chain {
+    fn height(&self) -> Result<u64> {
+        Ok(self.0.borrow().len() as u64 - 1)
+    }
+    fn block_hash(&self, h: u64) -> Result<BlockHash> {
+        Ok(self.0.borrow()[h as usize].block_hash())
+    }
+    fn block(&self, h: BlockHash) -> Result<Block> {
+        Ok(self
+            .0
+            .borrow()
+            .iter()
+            .find(|b| b.block_hash() == h)
+            .unwrap()
+            .clone())
+    }
+    fn transaction(&self, t: Txid) -> Result<Transaction> {
+        Ok(self
+            .0
+            .borrow()
+            .iter()
+            .flat_map(|b| &b.txdata)
+            .find(|x| x.compute_txid() == t)
+            .unwrap()
+            .clone())
+    }
+}
+fn config() -> WatchConfig {
+    let (f, _) = common::keys();
+    WatchConfig {
+        confirmations: 3,
+        minimum_sats: 10_000,
+        scripts: BTreeMap::from([(f.script([7; 32]).unwrap().to_p2wsh(), [7; 32])]),
+    }
+}
+#[test]
+fn fixed_script_vector() {
+    let (f, _) = common::keys();
+    let script = f.script([7; 32]).unwrap();
+    assert_eq!(script.to_hex_string(),"200707070707070707070707070707070707070707070707070707070707070707755221024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d07662102531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33721031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f53ae");
+    let mut reversed = f.keys.clone();
+    reversed.reverse();
+    assert_eq!(script, deposit_script([7; 32], 2, &reversed).unwrap());
+    assert!(deposit_address(Network::Bitcoin, [7; 32], 2, &f.keys).is_err());
+    assert!(Federation::new(2, vec![f.keys[0], f.keys[0]]).is_err());
+    println!(
+        "deposit address {}",
+        deposit_address(Network::Regtest, [7; 32], 2, &f.keys).unwrap()
+    );
+    println!(
+        "reserve address {}",
+        reserve_address(Network::Regtest, 2, &f.keys).unwrap()
+    );
+}
+#[test]
+fn watcher_restart_reorg_and_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let cfg = config();
+    let chain = Chain::new();
+    chain.push(vec![common::tx(
+        cfg.scripts.keys().next().unwrap().clone(),
+        10_000,
+        1,
+    )]);
+    let mut w = DepositWatcher::open(&path, cfg.clone()).unwrap();
+    assert!(DepositWatcher::open(&path, cfg.clone()).is_err());
+    assert!(w.poll(&chain).unwrap().is_empty());
+    chain.push(vec![]);
+    chain.push(vec![]);
+    assert!(matches!(
+        &w.poll(&chain).unwrap()[..],
+        [Event::Confirmed(_)]
+    ));
+    drop(w);
+    std::fs::write(path.with_extension("tmp"), b"interrupted temporary file").unwrap();
+    let mut w = DepositWatcher::open(&path, cfg.clone()).unwrap();
+    assert!(w.poll(&chain).unwrap().is_empty());
+    chain.0.borrow_mut().truncate(1);
+    assert!(matches!(
+        &w.poll(&chain).unwrap()[..],
+        [Event::ReorgAlert(_)]
+    ));
+    assert!(w.deposits().next().is_none());
+    assert!(w.poll(&chain).unwrap().is_empty());
+    drop(w);
+    std::fs::write(&path, b"broken").unwrap();
+    assert!(DepositWatcher::open(&path, cfg).is_err());
+}
+#[test]
+fn psbt_authorization_and_signatures() {
+    let (f, keys) = common::keys();
+    let u = vec![ReserveUtxo {
+        outpoint: OutPoint {
+            txid: Txid::from_byte_array([4; 32]),
+            vout: 0,
+        },
+        txout: TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: f.script([9; 32]).unwrap().to_p2wsh(),
+        },
+        recipient: [9; 32],
+    }];
+    let w = Withdrawal {
+        payout_sats: 30_000,
+        fee_sats: 1_000,
+        max_fee_sats: 1_000,
+        destination: f.reserve_script().unwrap().to_p2wsh(),
+    };
+    let original = build_withdrawal_psbt(&f, &u, &w).unwrap();
+    let mut a = original.clone();
+    let mut b = original.clone();
+    sign_partial(&mut a, &f, &u, &w, &keys[0]).unwrap();
+    assert!(finalize(&a, &f, &u, &w).is_err());
+    sign_partial(&mut b, &f, &u, &w, &keys[1]).unwrap();
+    let combined = combine(&[a.clone(), b], &f, &u, &w).unwrap();
+    let tx = finalize(&combined, &f, &u, &w).unwrap();
+    assert_eq!(tx.output[0].value.to_sat(), 29_000);
+    assert_eq!(tx.output[1].value.to_sat(), 20_000);
+    assert_eq!(tx.input[0].witness.len(), 4);
+    for kind in 0..6 {
+        let mut bad = a.clone();
+        match kind {
+            0 => bad.unsigned_tx.output[0].value = Amount::from_sat(1),
+            1 => bad.inputs[0].sighash_type = Some(sighash::EcdsaSighashType::None.into()),
+            2 => bad.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(90_000),
+            3 => bad.inputs.clear(),
+            4 => bad.inputs[0].final_script_witness = Some(Witness::new()),
+            _ => bad.unsigned_tx.input[0].sequence = Sequence::ZERO,
+        };
+        assert!(verify_withdrawal_psbt(&bad, &f, &u, &w).is_err());
+    }
+    assert!(build_withdrawal_psbt(&f, &[u[0].clone(), u[0].clone()], &w).is_err());
+    let mut expensive = w;
+    expensive.fee_sats += 1;
+    assert!(build_withdrawal_psbt(&f, &u, &expensive).is_err());
+}
+#[test]
+fn losing_depth_alerts_even_without_removing_inclusion_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let chain = Chain::new();
+    chain.push(vec![common::tx(
+        cfg.scripts.keys().next().unwrap().clone(),
+        10_000,
+        17,
+    )]);
+    chain.push(vec![]);
+    chain.push(vec![]);
+    let mut watcher = DepositWatcher::open(dir.path().join("state.json"), cfg).unwrap();
+    let deposit = match &watcher.poll(&chain).unwrap()[0] {
+        Event::Confirmed(d) => d.clone(),
+        _ => panic!(),
+    };
+    assert_eq!(
+        watcher.status(deposit.outpoint),
+        Some(DepositStatus::Confirmed { confirmations: 3 })
+    );
+    chain.0.borrow_mut().truncate(2);
+    assert!(matches!(
+        watcher.poll(&chain).unwrap().as_slice(),
+        [Event::ReorgAlert(_)]
+    ));
+    assert_eq!(
+        watcher.status(deposit.outpoint),
+        Some(DepositStatus::Seen { confirmations: 1 })
+    );
+}
+#[test]
+fn decimal_amounts() {
+    assert_eq!(rpc::btc_to_sats("1.00000001").unwrap(), 100_000_001);
+    for bad in ["-1", "0.000000001", "1e-8", "18446744073709551615"] {
+        assert!(rpc::btc_to_sats(bad).is_err());
+    }
+}
+#[test]
+fn watcher_crash_worker() {
+    if let Some(path) = std::env::var_os("BTCF_CRASH_STATE") {
+        let cfg = config();
+        let chain = Chain::new();
+        chain.push(vec![common::tx(
+            cfg.scripts.keys().next().unwrap().clone(),
+            10_000,
+            42,
+        )]);
+        chain.push(vec![]);
+        chain.push(vec![]);
+        let mut watcher = DepositWatcher::open(path, cfg).unwrap();
+        assert_eq!(watcher.poll(&chain).unwrap().len(), 1);
+        // Exit immediately without Rust destructors, like a killed process.
+        std::process::exit(37);
+    }
+}
+#[test]
+fn watcher_survives_process_exit_without_destructors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "watcher_crash_worker"])
+        .env("BTCF_CRASH_STATE", &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(37));
+    let cfg = config();
+    let chain = Chain::new();
+    chain.push(vec![common::tx(
+        cfg.scripts.keys().next().unwrap().clone(),
+        10_000,
+        42,
+    )]);
+    chain.push(vec![]);
+    chain.push(vec![]);
+    let mut watcher = DepositWatcher::open(&path, cfg).unwrap();
+    assert!(watcher.poll(&chain).unwrap().is_empty());
+    assert_eq!(watcher.journal().len(), 1);
+}
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn random_reorgs_never_duplicate_or_confirm_early(actions in prop::collection::vec((0u8..4,any::<u16>()),1..70)) {
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("state.json");let cfg=config();let chain=Chain::new();let mut reported=BTreeSet::new();
+        for (op,nonce) in actions {
+            if op==0 {let len=chain.0.borrow().len();if len>1 {chain.0.borrow_mut().truncate(1+(nonce as usize%(len-1)));}}
+            else {chain.push(vec![common::tx(cfg.scripts.keys().next().unwrap().clone(),if op==1 {9_999}else{10_000},nonce as u32)]);}
+            // Reopen on every step, exercising durable tombstones across reorg/reinclusion.
+            let mut watcher=DepositWatcher::open(&path,cfg.clone()).unwrap();
+            for event in watcher.poll(&chain).unwrap() {if let Event::Confirmed(deposit)=event {
+                prop_assert!(reported.insert(deposit.outpoint));prop_assert!(chain.height().unwrap()-deposit.height+1>=cfg.confirmations);
+                prop_assert_eq!(chain.block_hash(deposit.height).unwrap(),deposit.block);
+            }}
+        }
+    }
+}
+
+#[test]
+fn unknown_scripts_and_small_deposits_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let chain = Chain::new();
+    chain.push(vec![
+        common::tx(ScriptBuf::new(), 50_000, 1),
+        common::tx(cfg.scripts.keys().next().unwrap().clone(), 9_999, 2),
+    ]);
+    chain.push(vec![]);
+    chain.push(vec![]);
+    let mut watcher = DepositWatcher::open(dir.path().join("state.json"), cfg).unwrap();
+    assert!(watcher.poll(&chain).unwrap().is_empty());
+    assert_eq!(watcher.deposits().count(), 0);
+}
+
+#[test]
+fn frozen_address_vectors() {
+    let (fed, _) = common::keys();
+    let vectors: serde_json::Value = serde_json::from_str(include_str!("vectors.json")).unwrap();
+    assert_eq!(
+        fed.script([7; 32]).unwrap().to_hex_string(),
+        vectors["script"].as_str().unwrap()
+    );
+    assert_eq!(
+        deposit_address(Network::Regtest, [7; 32], 2, &fed.keys)
+            .unwrap()
+            .to_string(),
+        vectors["regtestDepositAddress"].as_str().unwrap()
+    );
+    assert_eq!(
+        reserve_address(Network::Regtest, 2, &fed.keys)
+            .unwrap()
+            .to_string(),
+        vectors["regtestReserveAddress"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn multiple_inputs_are_selected_and_signed_deterministically() {
+    let (f, keys) = common::keys();
+    let mut utxos: Vec<_> = (1..=3)
+        .map(|n| ReserveUtxo {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([n; 32]),
+                vout: 0,
+            },
+            txout: TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: f.script([n; 32]).unwrap().to_p2wsh(),
+            },
+            recipient: [n; 32],
+        })
+        .collect();
+    let w = Withdrawal {
+        payout_sats: 80_000,
+        fee_sats: 1_000,
+        max_fee_sats: 1_000,
+        destination: f.reserve_script().unwrap().to_p2wsh(),
+    };
+    let expected = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
+    utxos.reverse();
+    let mut p = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
+    assert_eq!(p, expected);
+    assert_eq!(p.inputs.len(), 2);
+    sign_partial(&mut p, &f, &utxos, &w, &keys[0]).unwrap();
+    sign_partial(&mut p, &f, &utxos, &w, &keys[1]).unwrap();
+    let tx = finalize(&p, &f, &utxos, &w).unwrap();
+    assert!(tx.input.iter().all(|i| i.witness.len() == 4));
+}

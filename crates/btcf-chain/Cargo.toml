@@ -1,0 +1,12 @@
+[package]
+name = "btcf-chain"
+description = "BTCf chain bank: federation, quorum, points and registries around the monetary engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+btcf-core = { path = "../btcf-core" }
+
+[dev-dependencies]
+serde_json = "1"

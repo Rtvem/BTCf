@@ -1,0 +1,9 @@
+[package]
+name = "btcf-sim"
+description = "Economic simulator for BTCf, driving the real monetary engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+btcf-core = { path = "../btcf-core" }

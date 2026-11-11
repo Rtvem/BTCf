@@ -1,0 +1,15 @@
+target/
+node_modules/
+dist/
+.anchor/
+test-ledger/
+*.log
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+.venv/
+# local test networks state and keys: never commit
+.localnet/
+*.keypair.json
