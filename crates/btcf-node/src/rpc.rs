@@ -1,0 +1,429 @@
+//! JSON-RPC 2.0 over HTTP (docs/RPC.md): a Solana-compatible subset plus `btcf_*` methods.
+//! HTTP worker threads only parse and forward; requests are answered on the core thread.
+
+use std::fs;
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use base64::Engine;
+use btcf_core::{BPS_DEN, VALIDATOR_SHARE_BPS};
+use btcf_runtime::{Pubkey, Signature, Transaction};
+use serde_json::{json, Value};
+
+use crate::node::{Event, Node};
+
+/// Largest request body accepted.
+const MAX_BODY: u64 = 1 << 20;
+
+/// Bitcoin-side information the node can show (filled in by the bridge configuration).
+pub struct BridgeInfo {
+    /// `regtest` or `signet`: never mainnet.
+    pub network: String,
+    pub reserve_address: String,
+    /// Confirmations the federation waits for before attesting a deposit.
+    pub confirmations: u32,
+    /// Per-recipient deposit address and witness script (hex) for a BTCf account.
+    pub deposit_address: Box<dyn Fn(&Pubkey) -> Option<(String, String)> + Send>,
+}
+
+#[derive(Debug)]
+struct RpcError(i64, String);
+
+fn invalid(msg: impl Into<String>) -> RpcError {
+    RpcError(-32602, msg.into())
+}
+
+type R = Result<Value, RpcError>;
+
+fn param<'a>(params: &'a Value, i: usize) -> Option<&'a Value> {
+    params.as_array().and_then(|a| a.get(i))
+}
+
+fn pubkey_param(params: &Value, i: usize) -> Result<Pubkey, RpcError> {
+    let s = param(params, i).and_then(Value::as_str).ok_or_else(|| invalid("expected a base58 public key"))?;
+    Pubkey::from_str(s).map_err(|_| invalid("invalid public key"))
+}
+
+fn sig_from(v: &Value) -> Result<Signature, RpcError> {
+    let s = v.as_str().ok_or_else(|| invalid("expected a base58 signature"))?;
+    Signature::from_str(s).map_err(|_| invalid("invalid signature"))
+}
+
+fn b64(s: &str) -> Result<Vec<u8>, RpcError> {
+    base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| invalid("invalid base64"))
+}
+
+fn err_text(r: &Result<(), btcf_runtime::TxError>) -> Value {
+    match r {
+        Ok(()) => Value::Null,
+        Err(e) => json!(format!("{e:?}")),
+    }
+}
+
+/// Handles one request body (a call or a batch) and returns the response body.
+pub fn handle(node: &mut Node, body: &str) -> String {
+    let v: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}).to_string(),
+    };
+    let out = match v {
+        Value::Array(calls) => Value::Array(calls.iter().map(|c| call(node, c)).collect()),
+        c => call(node, &c),
+    };
+    out.to_string()
+}
+
+fn call(node: &mut Node, req: &Value) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(json!([]));
+    match dispatch(node, method, &params) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(RpcError(code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+    }
+}
+
+fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
+    let chain = &node.chain;
+    let slot = chain.height();
+    let ctx = json!({"slot": slot});
+    let rt = chain.runtime();
+    match method {
+        "getHealth" => Ok(json!("ok")),
+        "getVersion" => Ok(json!({"solana-core": concat!("btcf-", env!("CARGO_PKG_VERSION")), "feature-set": 0})),
+        "getGenesisHash" => Ok(json!(chain.chain_id().to_string())),
+        "getSlot" | "getBlockHeight" => Ok(json!(slot)),
+        "getLatestBlockhash" => Ok(json!({
+            "context": ctx,
+            "value": {"blockhash": rt.latest_blockhash().to_string(), "lastValidBlockHeight": slot + btcf_runtime::MAX_RECENT_BLOCKHASHES as u64}
+        })),
+        "getBalance" => Ok(json!({"context": ctx, "value": rt.account(&pubkey_param(params, 0)?).btcf})),
+        "getMinimumBalanceForRentExemption" => Ok(json!(0)),
+        "getFeeForMessage" => {
+            let bytes = b64(param(params, 0).and_then(Value::as_str).ok_or_else(|| invalid("expected a base64 message"))?)?;
+            let message: solana_message::Message = bincode::deserialize(&bytes).map_err(|_| invalid("invalid message"))?;
+            let n = message.header.num_required_signatures as usize;
+            let tx = Transaction { signatures: vec![Signature::default(); n], message };
+            Ok(json!({"context": ctx, "value": rt.fee_for(&tx)}))
+        }
+        "sendTransaction" => {
+            let data = param(params, 0).and_then(Value::as_str).ok_or_else(|| invalid("expected a transaction"))?;
+            let cfg = param(params, 1).cloned().unwrap_or(json!({}));
+            let encoding = cfg.get("encoding").and_then(Value::as_str).unwrap_or("base58");
+            if encoding != "base64" {
+                return Err(invalid("only base64 encoding is supported"));
+            }
+            let tx: Transaction = bincode::deserialize(&b64(data)?).map_err(|_| invalid("invalid transaction"))?;
+            let preflight = !cfg.get("skipPreflight").and_then(Value::as_bool).unwrap_or(false);
+            match node.submit(tx, preflight) {
+                Ok(sig) => Ok(json!(sig.to_string())),
+                Err(e) => Err(RpcError(-32002, format!("Transaction rejected: {e:?}"))),
+            }
+        }
+        "getSignatureStatuses" => {
+            let sigs = param(params, 0).and_then(Value::as_array).ok_or_else(|| invalid("expected signatures"))?;
+            let mut value = Vec::with_capacity(sigs.len());
+            for s in sigs {
+                let sig = sig_from(s)?;
+                value.push(match chain.tx(&sig) {
+                    Some(r) => json!({"slot": r.slot, "confirmations": null, "err": err_text(&r.receipt.status),
+                                      "status": if r.receipt.status.is_ok() { json!({"Ok": null}) } else { json!({"Err": err_text(&r.receipt.status)}) },
+                                      "confirmationStatus": "finalized"}),
+                    None => Value::Null,
+                });
+            }
+            Ok(json!({"context": ctx, "value": value}))
+        }
+        "getTransaction" => {
+            let sig = sig_from(param(params, 0).ok_or_else(|| invalid("expected a signature"))?)?;
+            Ok(match chain.tx(&sig) {
+                None => Value::Null,
+                Some(r) => json!({
+                    "slot": r.slot,
+                    "blockTime": r.block_time,
+                    "meta": {"fee": r.receipt.fee, "err": err_text(&r.receipt.status), "logMessages": r.receipt.logs},
+                    "transaction": {
+                        "signatures": r.tx.signatures.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        "accounts": r.tx.message.account_keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+                    },
+                    "timing": {"receivedMs": r.received_ms, "finalizedMs": r.finalized_ms,
+                               "latencyMs": r.received_ms.map(|t| r.finalized_ms.saturating_sub(t))},
+                }),
+            })
+        }
+        "getSignaturesForAddress" => {
+            let key = pubkey_param(params, 0)?;
+            let limit = param(params, 1).and_then(|c| c.get("limit")).and_then(Value::as_u64).unwrap_or(1000).min(1000) as usize;
+            let list: Vec<Value> = chain
+                .signatures_for(&key)
+                .iter()
+                .rev()
+                .take(limit)
+                .filter_map(|s| chain.tx(s).map(|r| (s, r)))
+                .map(|(s, r)| json!({"signature": s.to_string(), "slot": r.slot, "err": err_text(&r.receipt.status), "blockTime": r.block_time,
+                                     "confirmationStatus": "finalized"}))
+                .collect();
+            Ok(json!(list))
+        }
+        "getBlock" => {
+            let h = param(params, 0).and_then(Value::as_u64).ok_or_else(|| invalid("expected a slot"))?;
+            Ok(match chain.block(h) {
+                None => Value::Null,
+                Some((b, c)) => json!({
+                    "slot": h,
+                    "blockhash": b.hash().to_string(),
+                    "previousBlockhash": b.header.parent.to_string(),
+                    "parentSlot": h - 1,
+                    "blockTime": b.header.timestamp,
+                    "producer": b.header.producer.to_string(),
+                    "stateHash": b.header.state_hash.to_string(),
+                    "round": c.round,
+                    "commitSignatures": c.votes.len(),
+                    "signatures": b.txs.iter().map(|t| t.signatures[0].to_string()).collect::<Vec<_>>(),
+                }),
+            })
+        }
+
+        // ------------------------------------------------------------ BTCf
+        "btcf_getAccount" => {
+            let a = rt.account(&pubkey_param(params, 0)?);
+            let l = rt.bank().ledger().preview(chain.now().max(rt.timestamp())).unwrap_or(*rt.bank().ledger());
+            let (assets, shares) = l.share_price().map_err(|e| RpcError(-32000, format!("{e:?}")))?;
+            let value = (a.sbtcf as u128 * assets as u128 / shares as u128) as u64;
+            Ok(json!({"btcf": a.btcf, "sbtcf": a.sbtcf, "sbtcfValue": value}))
+        }
+        "btcf_getLedger" => ledger_json(node),
+        "btcf_getValidators" => {
+            let bank = rt.bank();
+            let mut keys: Vec<&Pubkey> = bank.validator_balances().keys().collect();
+            for k in bank.validators().keys() {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            keys.sort();
+            Ok(json!(keys
+                .into_iter()
+                .map(|k| json!({
+                    "pubkey": k.to_string(),
+                    "active": bank.validators().contains_key(k),
+                    "points": bank.validators().get(k).copied().unwrap_or(0),
+                    "unclaimed": bank.validator_balances().get(k).copied().unwrap_or(0),
+                }))
+                .collect::<Vec<_>>()))
+        }
+        "btcf_getRedeems" => Ok(json!(rt
+            .redeems()
+            .iter()
+            .map(|(id, r)| json!({"id": id, "owner": r.owner.to_string(), "payoutSats": r.payout_sats,
+                                  "scriptPubkey": hex(&r.script_pubkey)}))
+            .collect::<Vec<_>>())),
+        "btcf_getTickets" => {
+            let owner = match param(params, 0) {
+                Some(Value::String(_)) => Some(pubkey_param(params, 0)?),
+                _ => None,
+            };
+            let tickets = rt.bank().tickets();
+            Ok(json!(rt
+                .ticket_owners()
+                .iter()
+                .filter(|(_, o)| owner.is_none_or(|w| w == **o))
+                .filter_map(|(id, o)| tickets.get(id).map(|t| json!({"id": id, "owner": o.to_string(), "assets": t.assets, "unlockTs": t.unlock_ts})))
+                .collect::<Vec<_>>()))
+        }
+        "btcf_getFees" => {
+            let p = rt.bank().ledger().params;
+            Ok(json!({
+                "feePerSignature": rt.fee_per_signature(),
+                "mintFeeBps": p.mint_fee_bps, "redeemFeeBps": p.redeem_fee_bps,
+                "minDepositSats": p.min_deposit_sats, "minRedeemSats": p.min_redeem_sats,
+                "minStake": p.min_stake, "unbondingSeconds": p.unbonding_seconds,
+                "btcConfirmations": node.bridge.as_ref().map(|b| b.confirmations),
+            }))
+        }
+        "btcf_getDepositAddress" => {
+            let key = pubkey_param(params, 0)?;
+            let b = node.bridge.as_ref().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
+            let (address, script) = (b.deposit_address)(&key).ok_or_else(|| RpcError(-32001, "deposit address unavailable".into()))?;
+            Ok(json!({"address": address, "script": script, "network": b.network, "confirmations": b.confirmations}))
+        }
+        "btcf_getReserve" => {
+            let l = rt.bank().ledger();
+            Ok(json!({
+                "address": node.bridge.as_ref().map(|b| b.reserve_address.clone()),
+                "network": node.bridge.as_ref().map(|b| b.network.clone()),
+                "totalSats": l.reserve_total, "committedSats": l.reserve_committed,
+                "freeSats": l.reserve_free().unwrap_or(0),
+            }))
+        }
+        "btcf_getNetwork" => {
+            let validators = chain.validators();
+            let n = validators.len();
+            let mut f: Vec<u64> = node.finality_ms.iter().copied().collect();
+            f.sort_unstable();
+            let last = chain.block(slot).map(|(b, _)| b.header.producer.to_string());
+            Ok(json!({
+                "slot": slot,
+                "timestamp": rt.timestamp(),
+                "validators": validators.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                "quorum": 2 * n / 3 + 1,
+                "producer": last,
+                "finalityMs": f.get(f.len() / 2),
+                "round": node.consensus.round(),
+                "peers": node.peer_count(),
+                "mempool": chain.mempool_len(),
+                "node": node.pubkey().to_string(),
+                "isValidator": node.consensus.is_validator(),
+            }))
+        }
+        "btcf_getStateHash" => Ok(json!({"slot": slot, "stateHash": rt.state_hash().to_string(), "tip": chain.tip_hash().to_string()})),
+        _ => Err(RpcError(-32601, format!("method not found: {method}"))),
+    }
+}
+
+fn ledger_json(node: &Node) -> R {
+    let rt = node.chain.runtime();
+    let now = node.chain.now().max(rt.timestamp());
+    let l = rt.bank().ledger().preview(now).unwrap_or(*rt.bank().ledger());
+    let e = |e: btcf_core::Error| RpcError(-32000, format!("{e:?}"));
+    let (cs, cf) = l.coverage().map_err(e)?;
+    let (pa, ps) = l.share_price().map_err(e)?;
+    Ok(json!({
+        "reserveTotal": l.reserve_total, "reserveCommitted": l.reserve_committed, "reserveFree": l.reserve_free().map_err(e)?,
+        "supply": l.supply, "pending": l.pending_emission().map_err(e)?, "supplyEffective": l.effective_supply().map_err(e)?,
+        "liquid": l.liquid().map_err(e)?, "poolAssets": l.pool_assets, "poolShares": l.pool_shares,
+        "unvestedRewards": l.unvested_rewards, "unbondingTotal": l.unbonding_total, "validatorUnclaimed": l.validator_unclaimed,
+        "epoch": l.epoch, "epochStartTs": l.epoch_start_ts, "epochEndTs": l.epoch_end_ts().map_err(e)?, "vestEndTs": l.vest_end_ts,
+        "accSupplySeconds": l.acc_supply_seconds.to_string(),
+        "coverage": {"sats": cs, "fsat": cf}, "sharePrice": {"assets": pa, "shares": ps},
+        "annualRate": "4%",
+        "validatorShare": format!("{}%", VALIDATOR_SHARE_BPS * 100 / BPS_DEN),
+        "stakerShare": format!("{}%", (BPS_DEN - VALIDATOR_SHARE_BPS) * 100 / BPS_DEN),
+        "asOf": now,
+    }))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// -------------------------------------------------------------------- HTTP
+
+const CORS: [(&str, &str); 3] = [
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Methods", "POST, GET, OPTIONS"),
+    ("Access-Control-Allow-Headers", "Content-Type, solana-client"),
+];
+
+fn header(k: &str, v: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("static header")
+}
+
+fn with_cors<R: std::io::Read>(mut resp: tiny_http::Response<R>) -> tiny_http::Response<R> {
+    for (k, v) in CORS {
+        resp.add_header(header(k, v));
+    }
+    resp
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Resolves a URL path inside `root`, refusing anything that could escape it.
+fn static_path(root: &Path, url: &str) -> Option<PathBuf> {
+    let rel = url.split(['?', '#']).next().unwrap_or("/").trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    let rel = Path::new(rel);
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let p = root.join(rel);
+    if p.is_file() {
+        Some(p)
+    } else {
+        // Single-page app: unknown routes get the index.
+        Some(root.join("index.html")).filter(|p| p.is_file())
+    }
+}
+
+/// A running HTTP server; [`RpcServer::stop`] releases its socket.
+pub struct RpcServer {
+    pub addr: SocketAddr,
+    server: Arc<tiny_http::Server>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl RpcServer {
+    pub fn stop(self) {
+        for _ in &self.workers {
+            self.server.unblock();
+        }
+        for w in self.workers {
+            let _ = w.join();
+        }
+    }
+}
+
+const WORKERS: usize = 4;
+
+/// Serves HTTP on `listener`.
+pub fn serve(listener: TcpListener, core: Sender<Event>, web_dir: Option<PathBuf>) -> std::io::Result<RpcServer> {
+    let addr = listener.local_addr()?;
+    let server = Arc::new(tiny_http::Server::from_listener(listener, None).map_err(std::io::Error::other)?);
+    let web = Arc::new(web_dir);
+    let mut workers = Vec::new();
+    for i in 0..WORKERS {
+        let (server, core, web) = (server.clone(), core.clone(), web.clone());
+        workers.push(thread::Builder::new().name(format!("rpc-{i}")).spawn(move || {
+            for mut req in server.incoming_requests() {
+                let resp = match req.method() {
+                    tiny_http::Method::Options => with_cors(tiny_http::Response::empty(204).boxed()),
+                    tiny_http::Method::Post => {
+                        let mut body = String::new();
+                        let ok = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), MAX_BODY), &mut body).is_ok();
+                        let (tx, rx) = mpsc::channel();
+                        let answer = if ok && core.send(Event::Rpc { body, reply: tx }).is_ok() {
+                            rx.recv_timeout(Duration::from_secs(15)).ok()
+                        } else {
+                            None
+                        };
+                        match answer {
+                            Some(a) => with_cors(
+                                tiny_http::Response::from_string(a).with_header(header("Content-Type", "application/json")).boxed(),
+                            ),
+                            None => with_cors(tiny_http::Response::from_string("node unavailable").with_status_code(503).boxed()),
+                        }
+                    }
+                    tiny_http::Method::Get => match web.as_ref().as_ref().and_then(|root| static_path(root, req.url())) {
+                        Some(p) => match fs::read(&p) {
+                            Ok(bytes) => with_cors(
+                                tiny_http::Response::from_data(bytes).with_header(header("Content-Type", content_type(&p))).boxed(),
+                            ),
+                            Err(_) => tiny_http::Response::from_string("not found").with_status_code(404).boxed(),
+                        },
+                        None => with_cors(tiny_http::Response::from_string("BTCf node: JSON-RPC on POST /").boxed()),
+                    },
+                    _ => tiny_http::Response::from_string("method not allowed").with_status_code(405).boxed(),
+                };
+                let _ = req.respond(resp);
+            }
+        })?);
+    }
+    Ok(RpcServer { addr, server, workers })
+}

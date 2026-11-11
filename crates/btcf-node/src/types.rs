@@ -27,7 +27,8 @@ pub struct BlockHeader {
     pub producer: Pubkey,
     /// Hash of the ordered transaction list.
     pub tx_root: Hash,
-    /// Runtime state hash after executing the block (and sealing it).
+    /// Runtime state hash after executing the transactions (before the block is sealed into the
+    /// recent-blockhash window, which only adds data from this header).
     pub state_hash: Hash,
 }
 

@@ -1,0 +1,392 @@
+//! The replicated application behind consensus: the runtime state after the last finalized block,
+//! the finalized blocks with their certificates, the mempool and the append-only block log.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use btcf_runtime::{BlockContext, Genesis, Hash, Pubkey, Receipt, Runtime, Signature, Transaction, TxError};
+
+use crate::consensus::App;
+use crate::types::{Block, BlockHeader, Certificate};
+
+/// Transactions per block, at most.
+pub const MAX_BLOCK_TXS: usize = 2_000;
+/// Transactions waiting in the mempool, at most.
+pub const MAX_MEMPOOL: usize = 20_000;
+/// How far in the future (seconds) a block timestamp may be, by the validator's own clock.
+pub const MAX_CLOCK_DRIFT: i64 = 10;
+/// Size of a block-log record, at most (bytes).
+const MAX_RECORD: usize = 64 << 20;
+
+pub fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn wall_secs() -> i64 {
+    (wall_ms() / 1000) as i64
+}
+
+/// A finalized transaction, for the RPC.
+#[derive(Debug, Clone)]
+pub struct TxRecord {
+    pub slot: u64,
+    pub block_time: i64,
+    pub tx: Transaction,
+    pub receipt: Receipt,
+    /// When this node first received the transaction (Unix ms), if it went through its mempool.
+    pub received_ms: Option<u64>,
+    /// When this node applied the block that finalized it (Unix ms).
+    pub finalized_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum ChainError {
+    Io(io::Error),
+    /// The data directory belongs to another chain.
+    GenesisMismatch,
+    /// A stored or received block does not verify.
+    InvalidBlock(u64, &'static str),
+    Genesis(TxError),
+}
+
+impl std::fmt::Display for ChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChainError::Io(e) => write!(f, "i/o: {e}"),
+            ChainError::GenesisMismatch => write!(f, "the data directory holds another chain"),
+            ChainError::InvalidBlock(h, why) => write!(f, "invalid block {h}: {why}"),
+            ChainError::Genesis(e) => write!(f, "invalid genesis: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ChainError {}
+
+impl From<io::Error> for ChainError {
+    fn from(e: io::Error) -> Self {
+        ChainError::Io(e)
+    }
+}
+
+pub type Clock = Box<dyn Fn() -> i64 + Send>;
+
+pub struct Chain {
+    genesis: Genesis,
+    chain_id: Hash,
+    runtime: Runtime,
+    blocks: Vec<(Block, Certificate)>,
+    txs: HashMap<Signature, TxRecord>,
+    by_address: HashMap<Pubkey, Vec<Signature>>,
+    mempool: VecDeque<Transaction>,
+    pending: HashMap<Signature, u64>,
+    /// Blocks already executed at the next height (proposals), by hash.
+    executed: HashMap<Hash, (Runtime, Vec<Receipt>)>,
+    me: Pubkey,
+    clock: Clock,
+    log: Option<File>,
+}
+
+impl Chain {
+    /// A chain in memory only.
+    pub fn new(genesis: Genesis, me: Pubkey, clock: Clock) -> Result<Self, ChainError> {
+        let runtime = Runtime::new(&genesis).map_err(ChainError::Genesis)?;
+        Ok(Self {
+            chain_id: genesis.hash(),
+            genesis,
+            runtime,
+            blocks: Vec::new(),
+            txs: HashMap::new(),
+            by_address: HashMap::new(),
+            mempool: VecDeque::new(),
+            pending: HashMap::new(),
+            executed: HashMap::new(),
+            me,
+            clock,
+            log: None,
+        })
+    }
+
+    /// A chain persisted in `dir` (`genesis.json`, `blocks.log`): stored blocks are verified and
+    /// replayed; an incomplete last record (crash while writing) is truncated.
+    pub fn open(genesis: Genesis, me: Pubkey, clock: Clock, dir: &Path) -> Result<Self, ChainError> {
+        std::fs::create_dir_all(dir)?;
+        let gpath = dir.join("genesis.json");
+        if gpath.exists() {
+            let stored: Genesis = serde_json::from_slice(&std::fs::read(&gpath)?).map_err(io::Error::other)?;
+            if stored != genesis {
+                return Err(ChainError::GenesisMismatch);
+            }
+        } else {
+            std::fs::write(&gpath, serde_json::to_vec_pretty(&genesis).map_err(io::Error::other)?)?;
+        }
+        let mut chain = Self::new(genesis, me, clock)?;
+        let path = Self::log_path(dir);
+        let mut good = 0u64;
+        if path.exists() {
+            let mut bytes = Vec::new();
+            File::open(&path)?.read_to_end(&mut bytes)?;
+            let mut at = 0usize;
+            while bytes.len() - at >= 4 {
+                let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                if len > MAX_RECORD || bytes.len() - at - 4 < len {
+                    break;
+                }
+                let (block, cert): (Block, Certificate) = bincode::deserialize(&bytes[at + 4..at + 4 + len])
+                    .map_err(|_| ChainError::InvalidBlock(chain.height() + 1, "undecodable record"))?;
+                chain.apply_finalized(block, cert)?;
+                at += 4 + len;
+                good = at as u64;
+            }
+        }
+        let log = OpenOptions::new().create(true).append(true).open(&path)?;
+        log.set_len(good)?;
+        chain.log = Some(log);
+        Ok(chain)
+    }
+
+    pub fn log_path(dir: &Path) -> PathBuf {
+        dir.join("blocks.log")
+    }
+
+    // ---------------------------------------------------------------- read access
+
+    pub fn genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+
+    /// Identifies the chain: the genesis hash. Votes and certificates are bound to it.
+    pub fn chain_id(&self) -> Hash {
+        self.chain_id
+    }
+
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Height of the last finalized block (0 = genesis only).
+    pub fn height(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    pub fn tip_hash(&self) -> Hash {
+        self.blocks.last().map_or(self.chain_id, |(b, _)| b.hash())
+    }
+
+    pub fn block(&self, height: u64) -> Option<&(Block, Certificate)> {
+        height.checked_sub(1).and_then(|i| self.blocks.get(i as usize))
+    }
+
+    pub fn tx(&self, sig: &Signature) -> Option<&TxRecord> {
+        self.txs.get(sig)
+    }
+
+    /// Signatures of the finalized transactions that reference `key`, oldest first.
+    pub fn signatures_for(&self, key: &Pubkey) -> &[Signature] {
+        self.by_address.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn is_pending(&self, sig: &Signature) -> bool {
+        self.pending.contains_key(sig)
+    }
+
+    pub fn mempool_len(&self) -> usize {
+        self.mempool.len()
+    }
+
+    /// The validator set for the next block (sorted).
+    pub fn validators(&self) -> Vec<Pubkey> {
+        self.runtime.bank().validators().keys().copied().collect()
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    // ---------------------------------------------------------------- mempool
+
+    /// Accepts a transaction into the mempool. With `preflight`, it is first executed against the
+    /// finalized state and refused if it would be rejected there.
+    pub fn submit(&mut self, tx: Transaction, preflight: bool) -> Result<Signature, TxError> {
+        let sig = *tx.signatures.first().ok_or(TxError::Malformed)?;
+        if self.txs.contains_key(&sig) {
+            return Err(TxError::AlreadyProcessed);
+        }
+        if self.pending.contains_key(&sig) {
+            return Ok(sig);
+        }
+        if self.mempool.len() >= MAX_MEMPOOL {
+            return Err(TxError::Bank("MempoolFull".into()));
+        }
+        if preflight {
+            let mut rt = self.runtime.clone();
+            rt.process(&self.next_context(self.next_producer()), &tx)?;
+        } else if tx.verify().is_err() {
+            return Err(TxError::InvalidSignature);
+        } else if !self.runtime.is_recent_blockhash(&tx.message.recent_blockhash) {
+            return Err(TxError::BlockhashNotFound);
+        }
+        self.pending.insert(sig, wall_ms());
+        self.mempool.push_back(tx);
+        Ok(sig)
+    }
+
+    fn next_producer(&self) -> Pubkey {
+        if self.runtime.bank().validators().contains_key(&self.me) {
+            self.me
+        } else {
+            self.validators().first().copied().unwrap_or(self.me)
+        }
+    }
+
+    fn next_context(&self, producer: Pubkey) -> BlockContext {
+        BlockContext { slot: self.height() + 1, timestamp: self.now().max(self.runtime.timestamp()), producer }
+    }
+
+    // ---------------------------------------------------------------- blocks
+
+    fn execute(&self, block: &Block) -> Result<(Runtime, Vec<Receipt>), &'static str> {
+        let h = &block.header;
+        if h.height != self.height() + 1 {
+            return Err("wrong height");
+        }
+        if h.parent != self.tip_hash() {
+            return Err("wrong parent");
+        }
+        if !self.runtime.bank().validators().contains_key(&h.producer) {
+            return Err("producer is not a validator");
+        }
+        if h.timestamp < self.runtime.timestamp() {
+            return Err("timestamp goes backwards");
+        }
+        if block.txs.len() > MAX_BLOCK_TXS {
+            return Err("too many transactions");
+        }
+        if h.tx_root != Block::tx_root(&block.txs) {
+            return Err("transaction root mismatch");
+        }
+        let ctx = BlockContext { slot: h.height, timestamp: h.timestamp, producer: h.producer };
+        let mut rt = self.runtime.clone();
+        let mut receipts = Vec::with_capacity(block.txs.len());
+        for tx in &block.txs {
+            receipts.push(rt.process(&ctx, tx).map_err(|_| "contains a rejected transaction")?);
+        }
+        if rt.state_hash() != h.state_hash {
+            return Err("state hash mismatch");
+        }
+        rt.seal(&ctx, block.hash());
+        Ok((rt, receipts))
+    }
+
+    /// Applies a finalized block: checks its certificate against the current validator set,
+    /// executes it (unless it was already executed as a proposal) and persists it.
+    pub fn apply_finalized(&mut self, block: Block, cert: Certificate) -> Result<(), ChainError> {
+        let height = self.height() + 1;
+        let id = block.hash();
+        if cert.height != height || cert.block != id || !cert.verify(&self.chain_id, &self.validators()) {
+            return Err(ChainError::InvalidBlock(height, "invalid commit certificate"));
+        }
+        let (rt, receipts) = match self.executed.remove(&id) {
+            Some(x) => x,
+            None => self.execute(&block).map_err(|why| ChainError::InvalidBlock(height, why))?,
+        };
+        if let Some(log) = &mut self.log {
+            let bytes = bincode::serialize(&(&block, &cert)).map_err(io::Error::other)?;
+            log.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            log.write_all(&bytes)?;
+            log.sync_data()?;
+        }
+        self.runtime = rt;
+        self.executed.clear();
+        let finalized_ms = wall_ms();
+        let included: HashSet<Signature> = receipts.iter().map(|r| r.signature).collect();
+        for (tx, receipt) in block.txs.iter().zip(receipts) {
+            let sig = receipt.signature;
+            for key in &tx.message.account_keys {
+                self.by_address.entry(*key).or_default().push(sig);
+            }
+            let received_ms = self.pending.remove(&sig);
+            let record = TxRecord {
+                slot: height,
+                block_time: block.header.timestamp,
+                tx: tx.clone(),
+                receipt,
+                received_ms,
+                finalized_ms,
+            };
+            self.txs.insert(sig, record);
+        }
+        // Drop what was included or can no longer be included.
+        let rt = &self.runtime;
+        let pending = &mut self.pending;
+        self.mempool.retain(|tx| {
+            let sig = tx.signatures[0];
+            let keep = !included.contains(&sig) && rt.is_recent_blockhash(&tx.message.recent_blockhash);
+            if !keep {
+                pending.remove(&sig);
+            }
+            keep
+        });
+        self.blocks.push((block, cert));
+        Ok(())
+    }
+
+    /// A finalized block received from a peer while catching up. `Ok(false)`: not the next height.
+    pub fn apply_synced(&mut self, block: Block, cert: Certificate) -> Result<bool, ChainError> {
+        if block.header.height != self.height() + 1 {
+            return Ok(false);
+        }
+        self.apply_finalized(block, cert)?;
+        Ok(true)
+    }
+}
+
+impl App for Chain {
+    fn build(&mut self, height: u64) -> Block {
+        debug_assert_eq!(height, self.height() + 1);
+        let ctx = self.next_context(self.me);
+        let mut rt = self.runtime.clone();
+        let mut txs = Vec::new();
+        let mut receipts = Vec::new();
+        for tx in &self.mempool {
+            if txs.len() == MAX_BLOCK_TXS {
+                break;
+            }
+            if let Ok(r) = rt.process(&ctx, tx) {
+                txs.push(tx.clone());
+                receipts.push(r);
+            }
+        }
+        let header = BlockHeader {
+            height,
+            parent: self.tip_hash(),
+            timestamp: ctx.timestamp,
+            producer: self.me,
+            tx_root: Block::tx_root(&txs),
+            state_hash: rt.state_hash(),
+        };
+        let block = Block { header, txs };
+        rt.seal(&ctx, block.hash());
+        self.executed.insert(block.hash(), (rt, receipts));
+        block
+    }
+
+    fn validate(&mut self, height: u64, block: &Block) -> bool {
+        if height != self.height() + 1 || block.header.timestamp > self.now() + MAX_CLOCK_DRIFT {
+            return false;
+        }
+        let id = block.hash();
+        if self.executed.contains_key(&id) {
+            return true;
+        }
+        match self.execute(block) {
+            Ok(x) => {
+                self.executed.insert(id, x);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
