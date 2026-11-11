@@ -9,6 +9,7 @@ license.workspace = true
 btcf-core = { path = "../btcf-core" }
 btcf-chain = { path = "../btcf-chain" }
 btcf-runtime = { path = "../btcf-runtime" }
+btcf-bitcoin = { path = "../btcf-bitcoin" }
 solana-instruction = "4"
 solana-message = { version = "6", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

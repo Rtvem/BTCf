@@ -215,6 +215,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "btcf-bridge"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "btcf-bitcoin",
+ "btcf-core",
+ "btcf-node",
+ "btcf-runtime",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-instruction",
+ "tiny_http",
+]
+
+[[package]]
 name = "btcf-chain"
 version = "0.1.0"
 dependencies = [
@@ -236,6 +252,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "bincode",
+ "btcf-bitcoin",
  "btcf-chain",
  "btcf-core",
  "btcf-runtime",

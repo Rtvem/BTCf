@@ -36,7 +36,7 @@ pub struct Config {
     /// Pause after a block is finalized before the next height starts (Tendermint's commit timeout).
     pub block_ms: u64,
     /// Bitcoin side, for `btcf_getDepositAddress` / `btcf_getReserve`.
-    pub bridge: Option<crate::rpc::BridgeInfo>,
+    pub bridge: Option<crate::bridge::BridgeConfig>,
 }
 
 pub enum Event {
@@ -84,7 +84,7 @@ enum Timer {
 pub struct Node {
     pub chain: Chain,
     pub consensus: Consensus,
-    pub bridge: Option<crate::rpc::BridgeInfo>,
+    pub bridge: Option<crate::bridge::NodeBridge>,
     key: Keypair,
     peers: BTreeMap<ConnId, PeerSender>,
     peer_heights: HashMap<ConnId, u64>,
@@ -127,8 +127,9 @@ impl Node {
 
     /// Starts the node's threads: P2P, RPC (if configured) and the core loop.
     pub fn spawn(cfg: Config) -> Result<Handle, ChainError> {
+        let registry = cfg.data_dir.as_ref().map(|d| d.join("deposit-recipients.json"));
         let mut node = Node::new(cfg.genesis, cfg.key, cfg.data_dir, cfg.timeouts, cfg.block_ms, Box::new(wall_secs))?;
-        node.bridge = cfg.bridge;
+        node.bridge = cfg.bridge.map(|b| crate::bridge::NodeBridge::new(b, registry));
         let (tx, rx) = mpsc::channel::<Event>();
         let p2p_addr = cfg.p2p.local_addr()?;
         let sink_tx = tx.clone();

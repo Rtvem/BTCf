@@ -1,0 +1,20 @@
+[package]
+name = "btcf-bridge"
+description = "BTCf validator bridge daemon: watches Bitcoin (regtest/Signet), attests deposits and payouts, co-signs reserve withdrawals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+btcf-bitcoin = { path = "../btcf-bitcoin" }
+btcf-node = { path = "../btcf-node" }
+btcf-runtime = { path = "../btcf-runtime" }
+solana-instruction = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+tiny_http = "0.12"
+
+[dev-dependencies]
+btcf-core = { path = "../btcf-core" }

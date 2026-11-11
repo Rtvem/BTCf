@@ -3,7 +3,7 @@
 //! ```text
 //! btcf-node genesis --validators 4 --out .localnet [--fee 1000]
 //! btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json --p2p 127.0.0.1:9100 \
-//!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 400]
+//!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 400] [--bridge .localnet/bridge.json]
 //! ```
 //!
 //! Local test networks only: the genesis is created with freshly generated keys, and the Bitcoin
@@ -85,7 +85,10 @@ fn run(args: &Args) -> Result<(), String> {
         web_dir: args.value("--web").map(PathBuf::from),
         timeouts: Timeouts::default(),
         block_ms,
-        bridge: None,
+        bridge: match args.value("--bridge") {
+            Some(p) => Some(btcf_node::bridge::BridgeConfig::load(std::path::Path::new(&p))?),
+            None => None,
+        },
     })
     .map_err(|e| e.to_string())?;
     println!("node {} p2p {} rpc {:?}", key.pubkey(), handle.p2p_addr, handle.rpc_addr);

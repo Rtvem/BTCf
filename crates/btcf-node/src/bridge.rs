@@ -1,0 +1,114 @@
+//! Bitcoin side of the federation as seen by a node: the federation's Bitcoin keys and the
+//! per-recipient deposit addresses (SPEC §8). Test networks only (regtest, Signet).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use btcf_bitcoin::bitcoin::{Network, PublicKey, ScriptBuf};
+use btcf_bitcoin::Federation;
+use btcf_runtime::Pubkey;
+use serde::{Deserialize, Serialize};
+
+/// `bridge.json`, shared by the nodes and the validators' bridge daemons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeConfig {
+    /// `regtest` or `signet`.
+    pub network: String,
+    /// Signatures needed to spend the reserve (the federation quorum).
+    pub threshold: u8,
+    /// Validator `i` (BTCf identity) holds Bitcoin key `i` (compressed, hex).
+    pub validators: Vec<String>,
+    pub bitcoin_keys: Vec<String>,
+    /// Bitcoin confirmations before a deposit or a payment is attested.
+    pub confirmations: u64,
+    pub min_deposit_sats: u64,
+    /// Bitcoin network fee deducted from each redemption payout.
+    pub withdrawal_fee_sats: u64,
+}
+
+impl BridgeConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let cfg: Self = serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        cfg.network()?;
+        cfg.federation()?;
+        if cfg.validators.len() != cfg.bitcoin_keys.len() || cfg.confirmations == 0 {
+            return Err("bridge.json: one Bitcoin key per validator and confirmations >= 1".into());
+        }
+        Ok(cfg)
+    }
+
+    pub fn network(&self) -> Result<Network, String> {
+        match self.network.as_str() {
+            "regtest" => Ok(Network::Regtest),
+            "signet" => Ok(Network::Signet),
+            n => Err(format!("network {n:?} refused: regtest or signet only")),
+        }
+    }
+
+    pub fn keys(&self) -> Result<Vec<PublicKey>, String> {
+        self.bitcoin_keys.iter().map(|k| PublicKey::from_str(k).map_err(|e| format!("bitcoin key {k}: {e}"))).collect()
+    }
+
+    pub fn federation(&self) -> Result<Federation, String> {
+        Federation::new(self.threshold, self.keys()?).map_err(|e| e.to_string())
+    }
+
+    pub fn validator_keys(&self) -> Result<Vec<Pubkey>, String> {
+        self.validators.iter().map(|v| Pubkey::from_str(v).map_err(|_| format!("validator {v}"))).collect()
+    }
+
+    /// Witness script and P2WSH output script of `recipient`'s deposit address.
+    pub fn deposit_scripts(&self, recipient: &Pubkey) -> Result<(ScriptBuf, ScriptBuf), String> {
+        let ws = self.federation()?.script(recipient.to_bytes()).map_err(|e| e.to_string())?;
+        let spk = ws.to_p2wsh();
+        Ok((ws, spk))
+    }
+
+    pub fn deposit_address(&self, recipient: &Pubkey) -> Result<String, String> {
+        let keys = self.keys()?;
+        btcf_bitcoin::deposit_address(self.network()?, recipient.to_bytes(), self.threshold, &keys)
+            .map(|a| a.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Where change and consolidated reserve funds are kept.
+    pub fn reserve_address(&self) -> Result<String, String> {
+        btcf_bitcoin::reserve_address(self.network()?, self.threshold, &self.keys()?).map(|a| a.to_string()).map_err(|e| e.to_string())
+    }
+}
+
+/// The node's view: configuration plus the recipients it has handed deposit addresses to.
+pub struct NodeBridge {
+    pub config: BridgeConfig,
+    pub recipients: BTreeSet<Pubkey>,
+    registry: Option<PathBuf>,
+}
+
+impl NodeBridge {
+    pub fn new(config: BridgeConfig, registry: Option<PathBuf>) -> Self {
+        let recipients = registry
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+            .map(|v| v.iter().filter_map(|s| Pubkey::from_str(s).ok()).collect())
+            .unwrap_or_default();
+        Self { config, recipients, registry }
+    }
+
+    /// Deposit address of `recipient`, remembered so that the bridges watch it.
+    pub fn register(&mut self, recipient: Pubkey) -> Result<(String, String), String> {
+        let (ws, _) = self.config.deposit_scripts(&recipient)?;
+        let address = self.config.deposit_address(&recipient)?;
+        if self.recipients.insert(recipient) {
+            if let Some(p) = &self.registry {
+                let list: Vec<String> = self.recipients.iter().map(|k| k.to_string()).collect();
+                let tmp = p.with_extension("tmp");
+                std::fs::write(&tmp, serde_json::to_vec(&list).unwrap()).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, p).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok((address, ws.to_hex_string()))
+    }
+}

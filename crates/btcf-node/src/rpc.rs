@@ -20,17 +20,6 @@ use crate::node::{Event, Node};
 /// Largest request body accepted.
 const MAX_BODY: u64 = 1 << 20;
 
-/// Bitcoin-side information the node can show (filled in by the bridge configuration).
-pub struct BridgeInfo {
-    /// `regtest` or `signet`: never mainnet.
-    pub network: String,
-    pub reserve_address: String,
-    /// Confirmations the federation waits for before attesting a deposit.
-    pub confirmations: u32,
-    /// Per-recipient deposit address and witness script (hex) for a BTCf account.
-    pub deposit_address: Box<dyn Fn(&Pubkey) -> Option<(String, String)> + Send>,
-}
-
 #[derive(Debug)]
 struct RpcError(i64, String);
 
@@ -52,6 +41,20 @@ fn pubkey_param(params: &Value, i: usize) -> Result<Pubkey, RpcError> {
 fn sig_from(v: &Value) -> Result<Signature, RpcError> {
     let s = v.as_str().ok_or_else(|| invalid("expected a base58 signature"))?;
     Signature::from_str(s).map_err(|_| invalid("invalid signature"))
+}
+
+/// A Bitcoin txid in display hex, returned in internal byte order.
+fn txid_param(params: &Value, i: usize) -> Result<[u8; 32], RpcError> {
+    let s = param(params, i).and_then(Value::as_str).ok_or_else(|| invalid("expected a txid"))?;
+    if s.len() != 64 {
+        return Err(invalid("txid: 64 hex characters"));
+    }
+    let mut b = [0u8; 32];
+    for (i, out) in b.iter_mut().enumerate() {
+        *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| invalid("txid: hex"))?;
+    }
+    b.reverse();
+    Ok(b)
 }
 
 fn b64(s: &str) -> Result<Vec<u8>, RpcError> {
@@ -243,25 +246,61 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                 "mintFeeBps": p.mint_fee_bps, "redeemFeeBps": p.redeem_fee_bps,
                 "minDepositSats": p.min_deposit_sats, "minRedeemSats": p.min_redeem_sats,
                 "minStake": p.min_stake, "unbondingSeconds": p.unbonding_seconds,
-                "btcConfirmations": node.bridge.as_ref().map(|b| b.confirmations),
+                "btcConfirmations": node.bridge.as_ref().map(|b| b.config.confirmations),
+                "btcWithdrawalFeeSats": node.bridge.as_ref().map(|b| b.config.withdrawal_fee_sats),
             }))
         }
         "btcf_getDepositAddress" => {
             let key = pubkey_param(params, 0)?;
-            let b = node.bridge.as_ref().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
-            let (address, script) = (b.deposit_address)(&key).ok_or_else(|| RpcError(-32001, "deposit address unavailable".into()))?;
-            Ok(json!({"address": address, "script": script, "network": b.network, "confirmations": b.confirmations}))
+            let b = node.bridge.as_mut().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
+            let (address, script) = b.register(key).map_err(|e| RpcError(-32001, e))?;
+            Ok(json!({"address": address, "witnessScript": script, "network": b.config.network,
+                      "confirmations": b.config.confirmations, "minDepositSats": b.config.min_deposit_sats}))
+        }
+        "btcf_getDepositRecipients" => {
+            Ok(json!(node.bridge.as_ref().map(|b| b.recipients.iter().map(|k| k.to_string()).collect::<Vec<_>>()).unwrap_or_default()))
         }
         "btcf_getReserve" => {
             let l = rt.bank().ledger();
             Ok(json!({
-                "address": node.bridge.as_ref().map(|b| b.reserve_address.clone()),
-                "network": node.bridge.as_ref().map(|b| b.network.clone()),
+                "address": node.bridge.as_ref().and_then(|b| b.config.reserve_address().ok()),
+                "network": node.bridge.as_ref().map(|b| b.config.network.clone()),
+                "threshold": node.bridge.as_ref().map(|b| b.config.threshold),
+                "signers": node.bridge.as_ref().map(|b| b.config.bitcoin_keys.len()),
                 "totalSats": l.reserve_total, "committedSats": l.reserve_committed,
                 "freeSats": l.reserve_free().unwrap_or(0),
             }))
         }
-        "btcf_getNetwork" => {
+        "btcf_getDepositStatus" => {
+            let txid = txid_param(params, 0)?;
+            let vout = param(params, 1).and_then(Value::as_u64).ok_or_else(|| invalid("expected vout"))? as u32;
+            let credited = rt.bank().is_credited(&btcf_chain::OutPoint { txid, vout });
+            let attestations: Vec<Value> = rt
+                .attestations()
+                .iter()
+                .filter_map(|(a, by)| match a {
+                    btcf_runtime::Attestation::Deposit { txid: t, vout: v, sats, recipient } if *t == txid && *v == vout => Some(json!({
+                        "sats": sats, "recipient": recipient.to_string(),
+                        "attesters": by.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+                    })),
+                    _ => None,
+                })
+                .collect();
+            Ok(json!({"credited": credited, "attestations": attestations}))
+        }
+        "btcf_getAttestations" => Ok(json!(rt
+            .attestations()
+            .iter()
+            .map(|(a, by)| {
+                let by: Vec<String> = by.iter().map(|k| k.to_string()).collect();
+                match a {
+                    btcf_runtime::Attestation::Deposit { txid, vout, sats, recipient } => json!({"kind": "deposit",
+                        "txid": btcf_runtime::txid_hex(txid), "vout": vout, "sats": sats, "recipient": recipient.to_string(), "attesters": by}),
+                    btcf_runtime::Attestation::Settle { id, btc_txid } => json!({"kind": "settle", "id": id,
+                        "txid": btcf_runtime::txid_hex(btc_txid), "attesters": by}),
+                }
+            })
+            .collect::<Vec<_>>())),        "btcf_getNetwork" => {
             let validators = chain.validators();
             let n = validators.len();
             let mut f: Vec<u64> = node.finality_ms.iter().copied().collect();

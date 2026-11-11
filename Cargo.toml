@@ -7,6 +7,7 @@ members = [
     "crates/btcf-chain",
     "crates/btcf-runtime",
     "crates/btcf-node",
+    "crates/btcf-bridge",
 ]
 # BTCf is its own chain. Solana is the execution model (accounts, atomic transactions, locks, slots),
 # not a network this repository deploys to.
