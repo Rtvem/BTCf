@@ -427,3 +427,58 @@ pub fn serve(listener: TcpListener, core: Sender<Event>, web_dir: Option<PathBuf
     }
     Ok(RpcServer { addr, server, workers })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("btcf-node-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    #[test]
+    fn static_path_resolves_files_and_spa_fallback() {
+        let root = temp_dir("static");
+        fs::write(root.0.join("index.html"), "<!doctype html><title>BTCf</title>").unwrap();
+        fs::write(root.0.join("app.js"), "console.log('btcf');").unwrap();
+
+        assert_eq!(static_path(&root.0, "/"), Some(root.0.join("index.html")));
+        assert_eq!(static_path(&root.0, ""), Some(root.0.join("index.html")));
+        assert_eq!(static_path(&root.0, "/app.js"), Some(root.0.join("app.js")));
+        assert_eq!(static_path(&root.0, "/app.js?v=1"), Some(root.0.join("app.js")));
+        assert_eq!(static_path(&root.0, "/unknown/route"), Some(root.0.join("index.html")));
+
+        assert_eq!(static_path(&root.0, "/../etc/passwd"), None);
+        assert_eq!(static_path(&root.0, "/a/../../x"), None);
+    }
+
+    #[test]
+    fn static_path_without_index_has_no_fallback() {
+        let root = temp_dir("static-no-index");
+
+        assert_eq!(static_path(&root.0, "/missing.js"), None);
+        assert_eq!(static_path(&root.0, "/"), None);
+    }
+
+    #[test]
+    fn content_type_covers_static_assets() {
+        assert_eq!(content_type(Path::new("index.html")), "text/html; charset=utf-8");
+        assert_eq!(content_type(Path::new("app.js")), "text/javascript; charset=utf-8");
+        assert_eq!(content_type(Path::new("style.css")), "text/css; charset=utf-8");
+        assert_eq!(content_type(Path::new("data.json")), "application/json");
+        assert_eq!(content_type(Path::new("logo.svg")), "image/svg+xml");
+        assert_eq!(content_type(Path::new("bundle.unknown")), "application/octet-stream");
+    }
+}

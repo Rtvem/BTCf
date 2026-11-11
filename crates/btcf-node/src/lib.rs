@@ -11,6 +11,7 @@
 pub mod chain;
 pub mod client;
 pub mod consensus;
+pub mod keyfile;
 pub mod net;
 pub mod node;
 pub mod rpc;

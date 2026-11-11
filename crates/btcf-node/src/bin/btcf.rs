@@ -1,0 +1,259 @@
+//! `btcf`: wallet and inspection CLI for a BTCf test network.
+//!
+//! ```text
+//! btcf [--url http://127.0.0.1:8899] <command>
+//!   keygen --out FILE                         new test keypair (Solana JSON format)
+//!   address --key FILE
+//!   balance (--key FILE | PUBKEY)
+//!   transfer --key FILE --to PUBKEY --amount BTCF [--sponsor FILE]
+//!   stake --key FILE --amount BTCF            BTCf -> sBTCf
+//!   unstake --key FILE --shares N             sBTCf -> unbonding ticket
+//!   claim --key FILE --ticket ID              ticket -> BTCf, after unbonding
+//!   redeem --key FILE --amount BTCF --script HEX     BTCf -> BTC (federation pays the script)
+//!   advance-epoch --key FILE                  closes the monthly epoch (permissionless, free)
+//!   claim-rewards --key FILE                  validator rewards and fees (free)
+//!   fed-deposit --keys F1,F2,F3 --to PUBKEY --txid HEX --vout N --sats N   (test federation)
+//!   fed-settle --keys F1,F2,F3 --id N --btc-txid HEX
+//!   fed-refund --keys F1,F2,F3 --id N
+//!   ledger | network | validators | redeems | fees | tickets [PUBKEY] | tx SIG | history PUBKEY
+//!   bench --key FILE --to PUBKEY --count N    transmission vs finality latency
+//! ```
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use btcf_node::client::RpcClient;
+use btcf_node::keyfile::{self, format_amount, parse_amount};
+use btcf_runtime::instruction as ix;
+use btcf_runtime::{Keypair, Pubkey, Signer, Transaction};
+use serde_json::{json, Value};
+use solana_instruction::Instruction;
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn value(&self, name: &str) -> Option<String> {
+        self.0.iter().position(|a| a == name).and_then(|i| self.0.get(i + 1)).cloned()
+    }
+
+    fn need(&self, name: &str) -> Result<String, String> {
+        self.value(name).ok_or_else(|| format!("missing {name}"))
+    }
+
+    fn key(&self, name: &str) -> Result<Keypair, String> {
+        keyfile::read(&PathBuf::from(self.need(name)?))
+    }
+
+    fn num(&self, name: &str) -> Result<u64, String> {
+        self.need(name)?.parse().map_err(|_| format!("{name}: integer expected"))
+    }
+
+    fn pubkey(&self, name: &str) -> Result<Pubkey, String> {
+        Pubkey::from_str(&self.need(name)?).map_err(|_| format!("{name}: base58 public key expected"))
+    }
+
+    /// First argument after the command that is not an option or an option's value.
+    fn positional(&self) -> Option<String> {
+        let mut i = 1;
+        while i < self.0.len() {
+            if self.0[i].starts_with("--") {
+                i += 2;
+            } else {
+                return Some(self.0[i].clone());
+            }
+        }
+        None
+    }
+}
+
+fn hex32(s: &str) -> Result<[u8; 32], String> {
+    let b = hex(s)?;
+    b.try_into().map_err(|_| "expected 32 bytes of hex".to_string())
+}
+
+fn hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("odd-length hex".into());
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "invalid hex".to_string())).collect()
+}
+
+/// Signs `ixs` with `signers` (the first one pays the fee), sends and waits for finalization.
+fn send(c: &RpcClient, ixs: &[Instruction], signers: &[&Keypair]) -> Result<(), String> {
+    let tx = Transaction::new_signed_with_payer(ixs, Some(&signers[0].pubkey()), signers, c.latest_blockhash()?);
+    let fee = c.call("getFeeForMessage", json!([base64_message(&tx)]))?["value"].as_u64().unwrap_or(0);
+    let t0 = Instant::now();
+    let sig = c.send(&tx)?;
+    let sent = t0.elapsed();
+    let (outcome, waited) = c.wait(&sig, Duration::from_secs(60))?;
+    println!("signature {sig}");
+    println!("network fee {} BTCf (paid by {})", format_amount(fee), signers[0].pubkey());
+    println!("accepted by the node after {:?}; finalized after {:?}", sent, sent + waited);
+    match outcome {
+        Ok(()) => {
+            println!("status: finalized, success");
+            Ok(())
+        }
+        Err(e) => Err(format!("finalized but failed (fee charged): {e}")),
+    }
+}
+
+fn base64_message(tx: &Transaction) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&tx.message).unwrap())
+}
+
+fn keys_list(args: &Args) -> Result<Vec<Keypair>, String> {
+    args.need("--keys")?.split(',').map(|p| keyfile::read(&PathBuf::from(p))).collect()
+}
+
+fn print(v: Value) {
+    println!("{}", serde_json::to_string_pretty(&v).unwrap());
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let url = args.value("--url").unwrap_or_else(|| "http://127.0.0.1:8899".into());
+    let c = RpcClient::new(&url)?;
+    let cmd = args.0.first().cloned().unwrap_or_default();
+    match cmd.as_str() {
+        "keygen" => {
+            let out = PathBuf::from(args.need("--out")?);
+            if out.exists() {
+                return Err(format!("{} already exists", out.display()));
+            }
+            let k = Keypair::new();
+            keyfile::write(&out, &k)?;
+            println!("{}", k.pubkey());
+            Ok(())
+        }
+        "address" => {
+            println!("{}", args.key("--key")?.pubkey());
+            Ok(())
+        }
+        "balance" => {
+            let key = match args.value("--key") {
+                Some(_) => args.key("--key")?.pubkey(),
+                None => Pubkey::from_str(&args.positional().ok_or("balance PUBKEY or --key FILE")?).map_err(|_| "invalid public key")?,
+            };
+            let a = c.balance(&key)?;
+            println!("{key}");
+            println!("  BTCf  {}", format_amount(a["btcf"].as_u64().unwrap_or(0)));
+            println!("  sBTCf {} parts (valeur {} BTCf)", format_amount(a["sbtcf"].as_u64().unwrap_or(0)), format_amount(a["sbtcfValue"].as_u64().unwrap_or(0)));
+            Ok(())
+        }
+        "transfer" => {
+            let k = args.key("--key")?;
+            let amount = parse_amount(&args.need("--amount")?)?;
+            let i = ix::transfer(&k.pubkey(), &args.pubkey("--to")?, amount);
+            match args.value("--sponsor") {
+                Some(_) => {
+                    let s = args.key("--sponsor")?;
+                    send(&c, &[i], &[&s, &k])
+                }
+                None => send(&c, &[i], &[&k]),
+            }
+        }
+        "stake" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::stake(&k.pubkey(), parse_amount(&args.need("--amount")?)?, 0)], &[&k])
+        }
+        "unstake" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::request_unstake(&k.pubkey(), args.num("--shares")?, 0)], &[&k])
+        }
+        "claim" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::claim_unstake(&k.pubkey(), args.num("--ticket")?)], &[&k])
+        }
+        "redeem" => {
+            let k = args.key("--key")?;
+            let script = hex(&args.need("--script")?)?;
+            send(&c, &[ix::request_redeem(&k.pubkey(), parse_amount(&args.need("--amount")?)?, 0, script)], &[&k])
+        }
+        "advance-epoch" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::advance_epoch()], &[&k])
+        }
+        "claim-rewards" => {
+            let k = args.key("--key")?;
+            send(&c, &[ix::claim_validator_rewards(&k.pubkey())], &[&k])
+        }
+        "fed-deposit" => {
+            let keys = keys_list(args)?;
+            let pks: Vec<Pubkey> = keys.iter().map(|k| k.pubkey()).collect();
+            let vout = args.num("--vout")? as u32;
+            let i = ix::deposit(&args.pubkey("--to")?, hex32(&args.need("--txid")?)?, vout, args.num("--sats")?, &pks);
+            send(&c, &[i], &keys.iter().collect::<Vec<_>>())
+        }
+        "fed-settle" => {
+            let keys = keys_list(args)?;
+            let pks: Vec<Pubkey> = keys.iter().map(|k| k.pubkey()).collect();
+            let i = ix::settle_redeem(args.num("--id")?, hex32(&args.need("--btc-txid")?)?, &pks);
+            send(&c, &[i], &keys.iter().collect::<Vec<_>>())
+        }
+        "fed-refund" => {
+            let keys = keys_list(args)?;
+            let pks: Vec<Pubkey> = keys.iter().map(|k| k.pubkey()).collect();
+            let id = args.num("--id")?;
+            let redeems = c.call("btcf_getRedeems", json!([]))?;
+            let owner = redeems
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"].as_u64() == Some(id)))
+                .and_then(|r| r["owner"].as_str())
+                .ok_or("unknown redemption")?;
+            let owner = Pubkey::from_str(owner).map_err(|_| "invalid owner")?;
+            send(&c, &[ix::refund_redeem(&owner, id, &pks)], &keys.iter().collect::<Vec<_>>())
+        }
+        "ledger" => Ok(print(c.call("btcf_getLedger", json!([]))?)),
+        "network" => Ok(print(c.call("btcf_getNetwork", json!([]))?)),
+        "validators" => Ok(print(c.call("btcf_getValidators", json!([]))?)),
+        "redeems" => Ok(print(c.call("btcf_getRedeems", json!([]))?)),
+        "fees" => Ok(print(c.call("btcf_getFees", json!([]))?)),
+        "tickets" => Ok(print(c.call("btcf_getTickets", json!(args.positional().into_iter().collect::<Vec<_>>()))?)),
+        "tx" => Ok(print(c.call("getTransaction", json!([args.positional().ok_or("tx SIGNATURE")?]))?)),
+        "history" => Ok(print(c.call("getSignaturesForAddress", json!([args.positional().ok_or("history PUBKEY")?]))?)),
+        "bench" => {
+            let k = args.key("--key")?;
+            let to = args.pubkey("--to")?;
+            let n = args.num("--count")?.max(1);
+            let (mut accept, mut fin) = (Vec::new(), Vec::new());
+            for i in 0..n {
+                let tx = Transaction::new_signed_with_payer(&[ix::transfer(&k.pubkey(), &to, 1 + i)], Some(&k.pubkey()), &[&k], c.latest_blockhash()?);
+                let t0 = Instant::now();
+                let sig = c.send(&tx)?;
+                let a = t0.elapsed();
+                let (r, w) = c.wait(&sig, Duration::from_secs(60))?;
+                r?;
+                accept.push(a.as_secs_f64() * 1e3);
+                fin.push((a + w).as_secs_f64() * 1e3);
+            }
+            accept.sort_by(f64::total_cmp);
+            fin.sort_by(f64::total_cmp);
+            let pct = |v: &[f64], p: usize| v[(v.len() - 1) * p / 100];
+            println!("{n} transfers");
+            println!("transmission (send -> accepted by the node): p50 {:.1} ms, p95 {:.1} ms", pct(&accept, 50), pct(&accept, 95));
+            println!("confirmation = finality (BFT: a block exists only once certified)");
+            println!("finality (send -> finalized):               p50 {:.1} ms, p95 {:.1} ms", pct(&fin, 50), pct(&fin, 95));
+            Ok(())
+        }
+        _ => Err("usage: see `btcf` source header or docs/CLI.md".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `--url` may come before the command.
+    if argv.first().map(String::as_str) == Some("--url") && argv.len() >= 2 {
+        let url: Vec<String> = argv.drain(..2).collect();
+        argv.extend(url);
+    }
+    match run(&Args(argv)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

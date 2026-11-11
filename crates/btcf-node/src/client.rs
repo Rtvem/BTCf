@@ -123,11 +123,36 @@ fn dechunk(body: &str) -> String {
     let mut rest = body;
     while let Some((size, tail)) = rest.split_once("\r\n") {
         let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
-        if n == 0 || tail.len() < n {
+        // `get` refuses a size that is too large or falls inside a UTF-8 character.
+        let (Some(chunk), Some(next)) = (tail.get(..n), tail.get(n..)) else { break };
+        if n == 0 {
             break;
         }
-        out.push_str(&tail[..n]);
-        rest = tail[n..].trim_start_matches("\r\n");
+        out.push_str(chunk);
+        rest = next.trim_start_matches("\r\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dechunk_decodes_chunked_body() {
+        assert_eq!(dechunk("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), "hello world");
+    }
+
+    #[test]
+    fn dechunk_empty_body_is_empty() {
+        assert_eq!(dechunk(""), "");
+    }
+
+    #[test]
+    fn dechunk_truncated_chunk_stops_without_panicking() {
+        assert_eq!(dechunk("5\r\nhel"), "");
+        assert_eq!(dechunk("5\r\nhello\r\n3\r\nab"), "hello");
+        // A size that ends inside a multi-byte character.
+        assert_eq!(dechunk("2\r\né\r\n1\r\né\r\n0\r\n\r\n"), "é");
+    }
 }
