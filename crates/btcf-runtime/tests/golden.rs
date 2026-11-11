@@ -42,6 +42,8 @@ fn render() -> String {
         ("write_down_reserve", ix::write_down_reserve(1_000, &v)),
         ("write_up_reserve", ix::write_up_reserve(2_000, &v)),
         ("set_validators", ix::set_validators(vec![a, b], &v)),
+        ("attest_deposit", ix::attest_deposit(&a, [0x11; 32], 3, 50_000, &b)),
+        ("attest_settle", ix::attest_settle(7, [0x22; 32], &b)),
     ];
     // A complete signed transfer: deterministic ed25519 key and fixed blockhash.
     let payer = Keypair::new_from_array([9; 32]);

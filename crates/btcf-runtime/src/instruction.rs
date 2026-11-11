@@ -48,6 +48,14 @@ pub enum BankInstruction {
     WriteUpReserve { sats: u64 },
     /// Accounts: `[attesters…]`.
     SetValidators { validators: Vec<Pubkey> },
+    /// One validator's own attestation of a confirmed Bitcoin deposit (`txid` in Bitcoin's internal
+    /// byte order). Once a quorum of the active federation has attested the same outpoint, amount and
+    /// recipient, the deposit is credited exactly as by `Deposit`. Each validator signs alone, so no
+    /// key ever has to be shared or gathered. Accounts: `[recipient (writable), validator (signer)]`.
+    AttestDeposit { txid: [u8; 32], vout: u32, sats: u64 },
+    /// One validator's attestation that redemption `id` was paid by Bitcoin transaction `btc_txid`;
+    /// settles it at quorum. Accounts: `[validator (signer)]`.
+    AttestSettle { id: u64, btc_txid: [u8; 32] },
 }
 
 impl BankInstruction {
@@ -65,6 +73,8 @@ impl BankInstruction {
                 | Self::WriteDownReserve { .. }
                 | Self::WriteUpReserve { .. }
                 | Self::SetValidators { .. }
+                | Self::AttestDeposit { .. }
+                | Self::AttestSettle { .. }
         )
     }
 }
@@ -150,4 +160,15 @@ pub fn write_up_reserve(sats: u64, by: &[Pubkey]) -> Instruction {
 
 pub fn set_validators(validators: Vec<Pubkey>, by: &[Pubkey]) -> Instruction {
     bank(BankInstruction::SetValidators { validators }, attesters(by).collect())
+}
+
+pub fn attest_deposit(recipient: &Pubkey, txid: [u8; 32], vout: u32, sats: u64, validator: &Pubkey) -> Instruction {
+    bank(
+        BankInstruction::AttestDeposit { txid, vout, sats },
+        vec![AccountMeta::new(*recipient, false), AccountMeta::new_readonly(*validator, true)],
+    )
+}
+
+pub fn attest_settle(id: u64, btc_txid: [u8; 32], validator: &Pubkey) -> Instruction {
+    bank(BankInstruction::AttestSettle { id, btc_txid }, vec![AccountMeta::new_readonly(*validator, true)])
 }

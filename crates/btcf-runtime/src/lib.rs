@@ -13,7 +13,7 @@
 
 pub mod instruction;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use btcf_chain::{Bank, OutPoint};
 use btcf_core::Params;
@@ -49,6 +49,13 @@ pub struct RedeemRecord {
     pub owner: Pubkey,
     pub payout_sats: u64,
     pub script_pubkey: Vec<u8>,
+}
+
+/// What a validator attests on its own (`AttestDeposit` / `AttestSettle`), awaiting a quorum.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Attestation {
+    Deposit { txid: [u8; 32], vout: u32, sats: u64, recipient: Pubkey },
+    Settle { id: u64, btc_txid: [u8; 32] },
 }
 
 /// Chain parameters fixed at genesis.
@@ -169,6 +176,8 @@ pub struct Runtime {
     accounts: BTreeMap<Pubkey, Account>,
     redeems: BTreeMap<u64, RedeemRecord>,
     ticket_owners: BTreeMap<u64, Pubkey>,
+    /// Individual attestations not yet at quorum, with the validators that made them.
+    attestations: BTreeMap<Attestation, BTreeSet<Pubkey>>,
     /// Recent block hashes, oldest first, with the signatures processed under each.
     recent: VecDeque<(Hash, Vec<Signature>)>,
     slot: u64,
@@ -257,6 +266,7 @@ impl Runtime {
             accounts: BTreeMap::new(),
             redeems: BTreeMap::new(),
             ticket_owners: BTreeMap::new(),
+            attestations: BTreeMap::new(),
             recent: VecDeque::from([(genesis_hash, Vec::new())]),
             slot: 0,
             timestamp: genesis.genesis_ts,
@@ -287,6 +297,10 @@ impl Runtime {
 
     pub fn ticket_owners(&self) -> &BTreeMap<u64, Pubkey> {
         &self.ticket_owners
+    }
+
+    pub fn attestations(&self) -> &BTreeMap<Attestation, BTreeSet<Pubkey>> {
+        &self.attestations
     }
 
     pub fn fee_per_signature(&self) -> u64 {
@@ -461,6 +475,7 @@ impl Runtime {
                     let by = ix.attesters(1)?;
                     let r = self.bank.deposit(now, OutPoint { txid: *txid, vout: *vout }, *sats, &by)?;
                     self.credit(&recipient, r.minted, 0)?;
+                    self.forget_deposit(txid, *vout);
                     logs.push(format!("deposit {sats} sats -> {} fsat (fee {} sats)", r.minted, r.fee_sats));
                 }
                 BankInstruction::RequestRedeem { amount, min_sats_out, script_pubkey } => {
@@ -484,7 +499,8 @@ impl Runtime {
                     let by = ix.attesters(0)?;
                     let payout = self.bank.settle_redeem(*id, &by)?;
                     self.redeems.remove(id);
-                    logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", hex(btc_txid)));
+                    self.forget_redeem(*id);
+                    logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", txid_hex(btc_txid)));
                 }
                 BankInstruction::RefundRedeem { id } => {
                     let owner = ix.writable(0)?;
@@ -495,6 +511,7 @@ impl Runtime {
                     }
                     let (minted, payout) = self.bank.refund_redeem(now, *id, &by)?;
                     self.redeems.remove(id);
+                    self.forget_redeem(*id);
                     self.credit(&owner, minted, 0)?;
                     logs.push(format!("redeem #{id} refunded: {payout} sats -> {minted} fsat"));
                 }
@@ -559,9 +576,67 @@ impl Runtime {
                     self.bank.set_validators(validators, &ix.attesters(0)?)?;
                     logs.push(format!("federation replaced: {} validators", validators.len()));
                 }
+                BankInstruction::AttestDeposit { txid, vout, sats } => {
+                    ix.expect_len(2)?;
+                    let recipient = ix.writable(0)?;
+                    let validator = ix.signer(1)?;
+                    let outpoint = OutPoint { txid: *txid, vout: *vout };
+                    if self.bank.is_credited(&outpoint) {
+                        return Err(btcf_chain::Error::DuplicateDeposit.into());
+                    }
+                    let key = Attestation::Deposit { txid: *txid, vout: *vout, sats: *sats, recipient };
+                    match self.attest(key, validator)? {
+                        Some(by) => {
+                            let r = self.bank.deposit(now, outpoint, *sats, &by)?;
+                            self.credit(&recipient, r.minted, 0)?;
+                            self.forget_deposit(txid, *vout);
+                            logs.push(format!("deposit {sats} sats attested by {} -> {} fsat (fee {} sats)", by.len(), r.minted, r.fee_sats));
+                        }
+                        None => logs.push(format!("deposit {}:{vout} attestation recorded", txid_hex(txid))),
+                    }
+                }
+                BankInstruction::AttestSettle { id, btc_txid } => {
+                    ix.expect_len(1)?;
+                    let validator = ix.signer(0)?;
+                    if !self.redeems.contains_key(id) {
+                        return Err(btcf_chain::Error::UnknownRedeem.into());
+                    }
+                    match self.attest(Attestation::Settle { id: *id, btc_txid: *btc_txid }, validator)? {
+                        Some(by) => {
+                            let payout = self.bank.settle_redeem(*id, &by)?;
+                            self.redeems.remove(id);
+                            self.forget_redeem(*id);
+                            logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", txid_hex(btc_txid)));
+                        }
+                        None => logs.push(format!("redeem #{id} payment attestation recorded")),
+                    }
+                }
             },
         }
         Ok(())
+    }
+
+    /// Records `validator`'s attestation. Returns the attesters once the active ones reach the quorum.
+    fn attest(&mut self, key: Attestation, validator: Pubkey) -> Result<Option<Vec<Pubkey>>, TxError> {
+        let active = self.bank.validators();
+        if !active.contains_key(&validator) {
+            return Err(btcf_chain::Error::UnknownValidator.into());
+        }
+        let set = self.attestations.entry(key).or_default();
+        if !set.insert(validator) {
+            return Err(btcf_chain::Error::DuplicateAttester.into());
+        }
+        let by: Vec<Pubkey> = set.iter().filter(|v| active.contains_key(v)).copied().collect();
+        let quorum = btcf_core::quorum::threshold(active.len()).map_err(|e| TxError::Bank(format!("{e:?}")))?;
+        Ok((by.len() >= quorum).then_some(by))
+    }
+
+    fn forget_deposit(&mut self, txid: &[u8; 32], vout: u32) {
+        self.attestations.retain(|a, _| !matches!(a, Attestation::Deposit { txid: t, vout: v, .. } if t == txid && *v == vout));
+    }
+
+    fn forget_redeem(&mut self, id: u64) {
+        self.attestations.retain(|a, _| !matches!(a, Attestation::Settle { id: i, .. } if *i == id));
     }
 
     // ---------------------------------------------------------------- integrity
@@ -625,6 +700,14 @@ impl Runtime {
             [&id.to_le_bytes(), r.owner.as_ref(), &r.payout_sats.to_le_bytes(), &(r.script_pubkey.len() as u64).to_le_bytes(), &r.script_pubkey].concat()
         }));
         section(&mut h, b"ticket-owners", self.ticket_owners.iter().map(|(id, o)| [&id.to_le_bytes(), o.as_ref()].concat()));
+        section(&mut h, b"attestations", self.attestations.iter().map(|(a, by)| {
+            let mut v = bincode::serialize(a).expect("attestation encoding cannot fail");
+            v.extend((by.len() as u64).to_le_bytes());
+            for k in by {
+                v.extend_from_slice(k.as_ref());
+            }
+            v
+        }));
         section(&mut h, b"recent", self.recent.iter().map(|(b, sigs)| {
             let mut v = b.as_ref().to_vec();
             v.extend((sigs.len() as u64).to_le_bytes());
@@ -648,8 +731,9 @@ fn section(h: &mut Sha256, name: &[u8], items: impl Iterator<Item = Vec<u8>>) {
     h.update(n.to_le_bytes());
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// A Bitcoin txid stored in internal byte order, displayed the way Bitcoin tools show it (reversed).
+pub fn txid_hex(txid: &[u8; 32]) -> String {
+    txid.iter().rev().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A decoded instruction of one of the two built-in programs.

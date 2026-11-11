@@ -1,0 +1,191 @@
+# CLI BTCf — guide utilisateur
+
+`btcf-node` crée un réseau de test local et exécute les nœuds validateurs. `btcf` est le portefeuille et l'outil d'inspection ; il parle au nœud en JSON-RPC (voir `docs/RPC.md`).
+
+## Prérequis
+
+- Rust et Cargo, pour compiler `btcf-node` et `btcf`.
+- Réseau local de test uniquement : jamais mainnet.
+- Clés de test uniquement ; `.localnet/` est ignoré par git.
+- Protocole non audité.
+
+Le côté Bitcoin (pont) n'accepte que regtest ou Signet.
+
+## Lancer un réseau local
+
+```sh
+scripts/localnet.sh start
+scripts/localnet.sh stop
+scripts/localnet.sh status
+scripts/localnet.sh reset   # arrête les nœuds et efface .localnet/
+```
+
+`start` exécute `btcf-node genesis --validators 4 --out .localnet`, puis quatre processus `btcf-node run` :
+
+| Nœud | RPC | P2P | Journal |
+|---|---|---|---|
+| v0 | 127.0.0.1:8899 | 127.0.0.1:9100 | `.localnet/v0/node.log` |
+| v1 | 127.0.0.1:8900 | 127.0.0.1:9101 | `.localnet/v1/node.log` |
+| v2 | 127.0.0.1:8901 | 127.0.0.1:9102 | `.localnet/v2/node.log` |
+| v3 | 127.0.0.1:8902 | 127.0.0.1:9103 | `.localnet/v3/node.log` |
+
+Équivalent manuel :
+
+```sh
+btcf-node genesis --validators 4 --out .localnet
+btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json \
+  --p2p 127.0.0.1:9100 --peer 127.0.0.1:9101 --peer 127.0.0.1:9102 \
+  --peer 127.0.0.1:9103 --rpc 127.0.0.1:8899
+```
+
+`genesis` génère des clés neuves, écrit `.localnet/vN/identity.json` et `.localnet/genesis.json`, puis affiche le hash de genèse et les clés publiques des validateurs.
+
+| Option `genesis` | Défaut | Rôle |
+|---|---|---|
+| `--validators N` | 4 | nombre de validateurs, de 1 à 16 |
+| `--out DIR` | `.localnet` | répertoire de sortie |
+| `--fee N` | 1000 | frais réseau par signature, en fsat |
+
+| Option `run` | Défaut | Rôle |
+|---|---|---|
+| `--dir DIR` | requis | répertoire du nœud (`identity.json`, `data/`) |
+| `--genesis FILE` | `<dir>/../genesis.json` | fichier de genèse |
+| `--p2p ADDR` | requis | adresse d'écoute P2P |
+| `--peer ADDR` | — | pair à contacter, répétable |
+| `--rpc ADDR` | désactivé | adresse d'écoute JSON-RPC |
+| `--web DIR` | désactivé | fichiers statiques servis par le nœud |
+| `--block-ms N` | 400 | cadence de production des blocs |
+
+## Portefeuille
+
+Syntaxe : `btcf [--url URL] COMMANDE`. L'URL par défaut est `http://127.0.0.1:8899` ; `--url` peut être placé avant la commande.
+
+Les montants BTCf s'écrivent en décimal, avec jusqu'à 8 décimales, et sont convertis exactement en fsat (1 BTCf = 10⁸ fsat). Le RPC expose les montants BTCf en fsat, les montants BTC en sats et les sBTCf en parts.
+
+### `btcf keygen --out FILE`
+Crée une paire de clés de test (format JSON Solana) ; refuse d'écraser un fichier existant.
+`btcf keygen --out alice.json`
+
+### `btcf address --key FILE`
+Affiche la clé publique.
+`btcf address --key alice.json`
+
+### `btcf balance (--key FILE | PUBKEY)`
+Affiche le solde BTCf, les parts sBTCf et leur valeur.
+`btcf balance --key alice.json`
+
+### `btcf transfer --key FILE --to PUBKEY --amount BTCF [--sponsor FILE]`
+Envoie des BTCf ; avec `--sponsor`, le sponsor signe en premier et paie les frais.
+`btcf transfer --key alice.json --to 7xKX... --amount 1.25`
+
+### `btcf stake --key FILE --amount BTCF`
+Convertit des BTCf en parts sBTCf.
+`btcf stake --key alice.json --amount 10`
+
+### `btcf unstake --key FILE --shares N`
+Convertit des parts sBTCf en ticket de sortie (unbonding).
+`btcf unstake --key alice.json --shares 100000000`
+
+### `btcf claim --key FILE --ticket ID`
+Réclame un ticket après l'unbonding et le convertit en BTCf.
+`btcf claim --key alice.json --ticket 3`
+
+### `btcf redeem --key FILE --amount BTCF --script HEX`
+Demande un rachat : la fédération paie le script Bitcoin (`scriptPubkey` en hexadécimal).
+`btcf redeem --key alice.json --amount 0.5 --script 0014...`
+
+### `btcf advance-epoch --key FILE`
+Clôt l'époque mensuelle ; opération permissionless et gratuite.
+`btcf advance-epoch --key alice.json`
+
+### `btcf claim-rewards --key FILE`
+Réclame les récompenses et frais du validateur ; gratuit.
+`btcf claim-rewards --key alice.json`
+
+### `btcf ledger`
+Affiche l'état monétaire (réserve, masse, pool, époque, couverture, prix de part, rendements).
+`btcf ledger`
+
+### `btcf network`
+Affiche slot, horodatage, validateurs, quorum, producteur et `finalityMs`.
+`btcf network`
+
+### `btcf validators`
+Affiche `pubkey`, `active`, `points` et `unclaimed` par validateur.
+`btcf validators`
+
+### `btcf redeems`
+Liste les rachats en attente de paiement Bitcoin.
+`btcf redeems`
+
+### `btcf fees`
+Affiche le barème : `feePerSignature`, `mintFeeBps`, `redeemFeeBps`, minimums, unbonding, confirmations.
+`btcf fees`
+
+### `btcf tickets [PUBKEY]`
+Liste les tickets de sortie, éventuellement filtrés par propriétaire.
+`btcf tickets 7xKX...`
+
+### `btcf tx SIG`
+Affiche une transaction (slot, blockTime, frais, erreur, logs, signatures).
+`btcf tx 5V...`
+
+### `btcf history PUBKEY`
+Liste les signatures d'une adresse, de la plus récente à la plus ancienne.
+`btcf history 7xKX...`
+
+## Opérations de la fédération de test
+
+Les identités des validateurs sont dans `.localnet/vN/identity.json`. Une opération de fédération exige 3 signatures sur 4 ; `--keys` prend une liste de fichiers séparés par des virgules.
+
+### `btcf fed-deposit --keys F1,F2,F3 --to PUBKEY --txid HEX --vout N --sats N`
+Crédite en BTCf un dépôt Bitcoin ; `--txid` est le txid Bitcoin de 32 octets en hexadécimal, dans l'ordre affiché par les outils Bitcoin (`bitcoin-cli`), `--vout` l'indice de sortie, `--sats` le montant en sats.
+
+```sh
+btcf fed-deposit --keys .localnet/v0/identity.json,.localnet/v1/identity.json,.localnet/v2/identity.json \
+  --to 7xKX... --txid 0123...ef --vout 0 --sats 100000
+```
+
+### `btcf fed-settle --keys F1,F2,F3 --id N --btc-txid HEX`
+Marque un rachat comme payé, avec le txid Bitcoin du paiement.
+
+```sh
+btcf fed-settle --keys .localnet/v0/identity.json,.localnet/v1/identity.json,.localnet/v2/identity.json \
+  --id 0 --btc-txid 0123...ef
+```
+
+### `btcf fed-refund --keys F1,F2,F3 --id N`
+Rembourse un rachat en attente ; le propriétaire est retrouvé via `btcf_getRedeems`.
+
+```sh
+btcf fed-refund --keys .localnet/v0/identity.json,.localnet/v1/identity.json,.localnet/v2/identity.json --id 0
+```
+
+Ces opérations de fédération sont gratuites.
+
+## Mesurer la latence
+
+### `btcf bench --key FILE --to PUBKEY --count N`
+Envoie `N` transferts (montants de 1 à N fsat) et mesure deux durées :
+
+- **transmission** : de l'envoi à l'acceptation par le nœud ;
+- **finalité** : de l'envoi à la finalisation.
+
+```sh
+btcf bench --key alice.json --to 7xKX... --count 100
+```
+
+Le résultat donne les percentiles p50 et p95 de chaque durée. Avec la finalité BFT, la confirmation est la finalité : un bloc n'existe qu'une fois certifié par le quorum (`q = floor(2n/3)+1` signatures, soit 3 sur 4), donc `confirmationStatus` vaut toujours `"finalized"` ; une transaction acceptée mais pas encore dans un bloc finalisé n'a pas de statut. Chaque commande qui envoie une transaction affiche aussi le temps d'acceptation et le temps de finalisation.
+
+## Frais
+
+Les frais réseau valent `feePerSignature × nombre de signatures`, en fsat, et sont payés en BTCf par le premier signataire. Ce premier signataire peut être un sponsor différent du titulaire des fonds (`transfer --sponsor`).
+
+Sont gratuites : les opérations de la fédération (`fed-deposit`, `fed-settle`, `fed-refund`), `advance-epoch` et `claim-rewards`. Les autres opérations paient les frais réseau ; une transaction finalisée mais en échec paie quand même ses frais. `btcf fees` affiche le barème courant.
+
+## Avertissements
+
+- Clés de test uniquement : ne jamais réutiliser ces clés ailleurs.
+- `.localnet/` est ignoré par git ; ne pas versionner les clés.
+- Jamais mainnet : réseau local de test seulement.
+- Protocole non audité.

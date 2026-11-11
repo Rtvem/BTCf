@@ -296,3 +296,45 @@ fn the_state_hash_commits_to_every_balance() {
     a.rt.process(&ctx, &tx).unwrap();
     assert_ne!(a.rt.state_hash(), b.rt.state_hash());
 }
+
+#[test]
+fn independent_attestations_credit_a_deposit_and_settle_a_redemption_at_quorum() {
+    let mut c = Chain::new(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([95; 32]);
+    let outsider = Keypair::new_from_array([96; 32]);
+    let txid = [0xd0; 32];
+    let attest = |c: &mut Chain, k: &Keypair, sats: u64| {
+        let tx = c.tx(&[ix::attest_deposit(&alice.pubkey(), txid, 1, sats, &k.pubkey())], &[k]);
+        c.run(&tx)
+    };
+    // Only validators attest, each once; attestations are free.
+    assert!(attest(&mut c, &outsider, UNIT).is_err());
+    assert_eq!(attest(&mut c, &v[0], UNIT).unwrap().fee, 0);
+    assert!(attest(&mut c, &v[0], UNIT).is_err());
+    // A validator attesting a different amount does not count towards the same claim.
+    attest(&mut c, &v[1], UNIT + 1).unwrap();
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, 0);
+    attest(&mut c, &v[2], UNIT).unwrap();
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, 0, "2 of 4 is not a quorum");
+    attest(&mut c, &v[3], UNIT).unwrap();
+    let minted = c.rt.account(&alice.pubkey()).btcf;
+    assert!(minted > 0, "3 of 4 attestations credit the deposit");
+    assert!(c.rt.attestations().is_empty(), "every attestation of the outpoint is forgotten once credited");
+    // The outpoint cannot be attested again.
+    assert!(attest(&mut c, &v[1], UNIT).is_err());
+
+    // Redemption settled by independent payment attestations.
+    let script = vec![0x51, 0x20].into_iter().chain([3u8; 32]).collect();
+    let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), minted / 2, 0, script)], &[&alice]);
+    c.run(&tx).unwrap();
+    let id = *c.rt.redeems().keys().next().unwrap();
+    for (i, k) in v.iter().take(3).enumerate() {
+        let tx = c.tx(&[ix::attest_settle(id, [0xee; 32], &k.pubkey())], &[k]);
+        c.run(&tx).unwrap();
+        assert_eq!(c.rt.redeems().contains_key(&id), i < 2);
+    }
+    assert_eq!(c.rt.bank().ledger().reserve_committed, 0);
+    let tx = c.tx(&[ix::attest_settle(id, [0xee; 32], &v[3].pubkey())], &[&v[3]]);
+    assert!(c.run(&tx).is_err(), "a settled redemption cannot be attested again");
+}

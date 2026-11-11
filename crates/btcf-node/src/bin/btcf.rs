@@ -68,9 +68,11 @@ impl Args {
     }
 }
 
-fn hex32(s: &str) -> Result<[u8; 32], String> {
-    let b = hex(s)?;
-    b.try_into().map_err(|_| "expected 32 bytes of hex".to_string())
+/// A Bitcoin txid as Bitcoin tools display it; returned in internal byte order (reversed).
+fn txid(s: &str) -> Result<[u8; 32], String> {
+    let mut b: [u8; 32] = hex(s)?.try_into().map_err(|_| "expected a 32-byte txid in hex".to_string())?;
+    b.reverse();
+    Ok(b)
 }
 
 fn hex(s: &str) -> Result<Vec<u8>, String> {
@@ -184,13 +186,13 @@ fn run(args: &Args) -> Result<(), String> {
             let keys = keys_list(args)?;
             let pks: Vec<Pubkey> = keys.iter().map(|k| k.pubkey()).collect();
             let vout = args.num("--vout")? as u32;
-            let i = ix::deposit(&args.pubkey("--to")?, hex32(&args.need("--txid")?)?, vout, args.num("--sats")?, &pks);
+            let i = ix::deposit(&args.pubkey("--to")?, txid(&args.need("--txid")?)?, vout, args.num("--sats")?, &pks);
             send(&c, &[i], &keys.iter().collect::<Vec<_>>())
         }
         "fed-settle" => {
             let keys = keys_list(args)?;
             let pks: Vec<Pubkey> = keys.iter().map(|k| k.pubkey()).collect();
-            let i = ix::settle_redeem(args.num("--id")?, hex32(&args.need("--btc-txid")?)?, &pks);
+            let i = ix::settle_redeem(args.num("--id")?, txid(&args.need("--btc-txid")?)?, &pks);
             send(&c, &[i], &keys.iter().collect::<Vec<_>>())
         }
         "fed-refund" => {
