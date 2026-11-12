@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "btcf-bitcoin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bitcoin",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "btcf-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "btcf-bitcoin",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "btcf-chain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "btcf-core",
  "serde_json",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "btcf-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde_json",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "btcf-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bincode",
@@ -268,14 +268,14 @@ dependencies = [
 
 [[package]]
 name = "btcf-pq-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fips204",
 ]
 
 [[package]]
 name = "btcf-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bincode",
  "btcf-chain",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "btcf-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "btcf-core",
 ]
