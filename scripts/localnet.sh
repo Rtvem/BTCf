@@ -47,7 +47,8 @@ start_bitcoind() {
     if [ "$i" -gt 60 ]; then echo "bitcoind did not answer"; return 1; fi
     sleep 0.5
   done
-  btc createwallet "funding" >/dev/null 2>&1 || true
+  # A restart over existing data finds the wallet on disk but not loaded.
+  btc createwallet "funding" >/dev/null 2>&1 || btc loadwallet "funding" >/dev/null 2>&1 || true
   local mine
   mine=$(btc -rpcwallet=funding getnewaddress)
   local blocks
