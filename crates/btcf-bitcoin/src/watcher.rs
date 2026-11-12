@@ -37,7 +37,7 @@ pub enum DepositStatus {
     Seen { confirmations: u64 },
     Confirmed { confirmations: u64 },
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct State {
     version: u32,
     config: WatchConfig,
@@ -203,6 +203,10 @@ impl DepositWatcher {
         next.hashes = hashes;
         next.seen = seen;
         next.journal.extend(events.clone());
+        // No new block: nothing to write (an fsync per poll is costly on some filesystems).
+        if next == self.state {
+            return Ok(events);
+        }
         self.save(&next)?;
         self.state = next;
         Ok(events)

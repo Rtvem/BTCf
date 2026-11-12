@@ -25,7 +25,7 @@ acceptée mais pas encore dans un bloc finalisé n'a pas de statut (`null`).
 | `getMinimumBalanceForRentExemption` | `size` | `0` (pas de loyer) |
 | `getFeeForMessage` | `message base64` | `{ context, value: <fsat> }` |
 | `sendTransaction` | `tx base64`, `{ encoding: "base64" }` | signature base58 ; erreur `-32002` avec le motif si la transaction est rejetée |
-| `getSignatureStatuses` | `[signatures]` | `{ context, value: [ { slot, confirmations: null, err, confirmationStatus: "finalized" } \| null ] }` |
+| `getSignatureStatuses` | `[signatures]` | `{ context, value: [ { slot, confirmations: null, err, confirmationStatus: "finalized" } \| null ] }` ; une transaction retirée du mempool sans inclusion (frais devenu impayable, blockhash expiré) donne `{ slot: null, err: "<motif>", confirmationStatus: "dropped" }`, définitif sauf renvoi |
 | `getTransaction` | `signature` | `{ slot, blockTime, meta: { fee, err, logMessages }, transaction: { signatures, accounts } }` ou `null` |
 | `getSignaturesForAddress` | `pubkey`, `{ limit? }` | `[ { signature, slot, err, blockTime } ]`, du plus récent au plus ancien |
 | `getBlock` | `slot` | `{ slot, blockhash, previousBlockhash, parentSlot, blockTime, producer, stateHash, signatures: [...] }` ou `null` |

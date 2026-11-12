@@ -79,7 +79,7 @@ test (envoi d'une émission, minage).
 | `crates/btcf-core` | moteur monétaire `no_std`, sans dépendance, entiers vérifiés uniquement |
 | `crates/btcf-chain` | banque : fédération, quorum, points, rachats, tickets de sortie, candidats validateurs, dépôts crédités |
 | `crates/btcf-runtime` | exécution des transactions au format Solana : BTCf/sBTCf, banque, frais en BTCf, attestations, signatures ML-DSA |
-| `crates/btcf-pq-wasm` | ML-DSA-65 en WebAssembly pour le portefeuille web : le même code que la chaîne |
+| `crates/btcf-pq-wasm` | ML-DSA-65 en WebAssembly pour le portefeuille web : le même code que la chaîne (`scripts/build-pq-wasm.sh` régénère `packages/sdk/src/btcf_pq.wasm`) |
 | `crates/btcf-node` | nœud validateur : consensus BFT (Tendermint), réseau, journal des blocs, JSON-RPC, CLI `btcf` |
 | `crates/btcf-bitcoin` | Bitcoin : adresse de la caisse, lecture des émissions `OP_RETURN`, réorganisations, PSBT multisig |
 | `crates/btcf-bridge` | pont d'un validateur : attestations d'émission, cosignature et attestation des paiements |
@@ -103,6 +103,23 @@ scripts/localnet.sh start && node apps/web/e2e.mjs   # parcours complet dans un 
 
 Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isolé
 (`crates/btcf-bitcoin/install-bitcoin.sh`) ; sans `bitcoind`, ils affichent SKIP.
+
+## État vérifié (v0.2)
+
+Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validateurs :
+
+- 98 tests Rust du workspace, modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
+  (`apps/web/e2e.mjs`) : émission, transfert, staking, rachat, candidature de validateur ;
+- de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`) : émission par une
+  transaction, rachat payé par le multisig, départ d'un validateur, déplacement de la réserve vers le multisig
+  3-sur-3 des autres, puis rachat et émission sur la nouvelle adresse, réserve Bitcoin égale aux comptes ;
+- environ 1 300 transferts par seconde (4 nœuds sur une machine), finalité médiane environ 430 ms ;
+- chaîne au repos : un bloc vide par minute (environ 15 Mo par jour, surtout les signatures ML-DSA) ;
+- binaires (release, Linux x86-64) : `btcf-node` 3,4 Mo, `btcf` 1,4 Mo, `btcf-bridge` 5,2 Mo.
+
+**Limites connues** : non audité ; Signet configuré (`start_height`) mais pas encore testé, mainnet refusé ;
+pas de slashing (par conception, la mise est rendue au départ) ; la caisse Bitcoin reste un multisig secp256k1,
+non post-quantique ; débit mesuré sur une seule machine, pas sur un réseau réel.
 
 ## Licence
 

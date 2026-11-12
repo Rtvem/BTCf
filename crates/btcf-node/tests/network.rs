@@ -252,6 +252,40 @@ fn an_idle_chain_does_not_grow() {
     assert_eq!(net.account(3, &bob.pubkey()).0, 1_000);
 }
 
+#[test]
+fn mempool_leftovers_get_a_block_or_a_reason() {
+    // The heartbeat (an hour) never fires: every block here is triggered by a transaction.
+    let net = Net::start(4, Some(3_600_000));
+    let alice = Keypair::new_from_array([1; 32]);
+    let bob = Keypair::new_from_array([2; 32]);
+    let carol = Keypair::new_from_array([3; 32]);
+    net.deposit(&alice.pubkey(), UNIT, 1);
+    net.deposit(&carol.pubkey(), UNIT, 2);
+
+    // The first spends all of alice's balance, leaving nothing for the second's fee: both pass
+    // preflight against the finalized state, the second can then never be included. A third
+    // arrives while the block is under way.
+    let (all, _) = net.account(0, &alice.pubkey());
+    let c = net.client(0);
+    let hash = c.latest_blockhash().unwrap();
+    let spend = |amount| Transaction::new_signed_with_payer(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), amount)], Some(&alice.pubkey()), &[&alice], hash);
+    let first = c.send(&spend(all - FEE)).unwrap();
+    let second = c.send(&spend(1)).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let late = Transaction::new_signed_with_payer(&[ix::transfer(&carol.pubkey(), &bob.pubkey(), 1_000)], Some(&carol.pubkey()), &[&carol], hash);
+    let late = net.client(1).send(&late).unwrap();
+
+    let wait = Duration::from_secs(20);
+    assert_eq!(c.wait(&first, wait).unwrap().0, Ok(()));
+    let (outcome, took) = c.wait(&second, wait).unwrap();
+    assert_eq!(outcome, Err("InsufficientFundsForFee".into()), "the second spend is dropped with its reason");
+    eprintln!("the dropped spend was reported after {took:?}");
+    let (outcome, took) = net.client(1).wait(&late, wait).unwrap();
+    assert_eq!(outcome, Ok(()), "the late transfer gets its own block, not the heartbeat ({took:?})");
+    assert_eq!(net.account(2, &bob.pubkey()).0, all - FEE + 1_000);
+    assert_eq!(net.client(0).call("btcf_getNetwork", json!([])).unwrap()["mempool"], 0);
+}
+
 /// Throughput on 4 local nodes (one machine): pre-signed transfers sent in parallel to the four
 /// RPC servers, timed until the last one is finalized.
 /// `cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`

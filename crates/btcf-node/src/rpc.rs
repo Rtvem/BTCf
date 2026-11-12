@@ -137,7 +137,15 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                     Some(r) => json!({"slot": r.slot, "confirmations": null, "err": err_text(&r.receipt.status),
                                       "status": if r.receipt.status.is_ok() { json!({"Ok": null}) } else { json!({"Err": err_text(&r.receipt.status)}) },
                                       "confirmationStatus": "finalized"}),
-                    None => Value::Null,
+                    // Dropped without inclusion: final unless resubmitted.
+                    None => match chain.dropped(&sig) {
+                        Some(e) => {
+                            let err = format!("{e:?}");
+                            json!({"slot": null, "confirmations": null, "err": err, "status": {"Err": err},
+                                   "confirmationStatus": "dropped"})
+                        }
+                        None => Value::Null,
+                    },
                 });
             }
             Ok(json!({"context": ctx, "value": value}))
@@ -411,6 +419,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
 }

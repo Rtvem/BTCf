@@ -57,6 +57,8 @@ fn e<E: std::fmt::Display>(x: E) -> String {
 
 /// A candidate checks the latest block at most this often (it needs 20 checks in six months).
 pub const CHECK_EVERY_SECS: i64 = 3_600;
+/// Steps between two reserve checks when neither Bitcoin nor the books moved.
+const RESCAN_EVERY: u64 = 60;
 
 /// The versions of one Bitcoin payment (a redemption, or a reserve move) this bridge signed. Every
 /// version spends `anchor`, so at most one of them can ever confirm: no double payment, yet a
@@ -174,6 +176,9 @@ pub struct Bridge {
     /// Deposits the chain has credited.
     credited: BTreeSet<OutPoint>,
     steps: u64,
+    /// What the last reserve check saw (Bitcoin height, booked reserve, move target): a UTXO-set
+    /// scan is only redone when one of them changed, or every `RESCAN_EVERY` steps.
+    reserve_seen: Option<(u64, u64, Option<String>)>,
     last_check: Option<i64>,
     declared: bool,
     last_epoch_try: Option<(u64, i64)>,
@@ -511,6 +516,7 @@ impl Bridge {
             watcher: None,
             credited: BTreeSet::new(),
             steps: 0,
+            reserve_seen: None,
             last_check: None,
             declared: false,
             last_epoch_try: None,
@@ -549,9 +555,11 @@ impl Bridge {
             self.note(format!("rotation: {x}"));
         }
         self.steps += 1;
-        if self.steps % 5 == 1 {
-            if let Err(x) = self.check_reserve(&view) {
-                self.note(format!("reserve check: {x}"));
+        let seen = self.shared.btc.height().ok().map(|h| (h, view.reserve_total, view.target.as_ref().map(|(_, hash)| hash.clone())));
+        if seen.is_none() || seen != self.reserve_seen || self.steps % RESCAN_EVERY == 0 {
+            match self.check_reserve(&view) {
+                Ok(()) => self.reserve_seen = seen,
+                Err(x) => self.note(format!("reserve check: {x}")),
             }
         }
     }

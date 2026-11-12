@@ -20,6 +20,8 @@ pub const MAX_MEMPOOL: usize = 20_000;
 pub const MAX_CLOCK_DRIFT: i64 = 10;
 /// Size of a block-log record, at most (bytes).
 const MAX_RECORD: usize = 64 << 20;
+/// Dropped transactions remembered for their status, at most.
+const MAX_DROPPED: usize = 10_000;
 
 pub fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -84,9 +86,15 @@ pub struct Chain {
     pending: HashMap<Signature, u64>,
     /// Blocks already executed at the next height (proposals), by hash.
     executed: HashMap<Hash, (Runtime, Vec<Receipt>)>,
-    /// Mempool transactions that were already pending when the last block was finalized: they had
-    /// their chance and alone do not justify a new block (see [`Chain::has_new_work`]).
+    /// Valid mempool transactions left out of the last two finalized blocks: they had their chance
+    /// and alone do not justify a new block (see [`Chain::has_new_work`]).
     stale: HashSet<Signature>,
+    /// Valid mempool transactions left out of the last finalized block.
+    left_out: HashSet<Signature>,
+    /// Transactions dropped from the mempool without inclusion, with the reason (bounded, oldest
+    /// forgotten first), so that a client waiting on one learns why instead of timing out.
+    dropped: HashMap<Signature, TxError>,
+    dropped_order: VecDeque<Signature>,
     /// The last block was full: what is left in the mempool still needs blocks.
     last_full: bool,
     me: Pubkey,
@@ -109,6 +117,9 @@ impl Chain {
             pending: HashMap::new(),
             executed: HashMap::new(),
             stale: HashSet::new(),
+            left_out: HashSet::new(),
+            dropped: HashMap::new(),
+            dropped_order: VecDeque::new(),
             last_full: false,
             me,
             clock,
@@ -199,13 +210,19 @@ impl Chain {
         self.pending.contains_key(sig)
     }
 
+    /// Why a transaction was dropped from the mempool without inclusion, if it was.
+    pub fn dropped(&self, sig: &Signature) -> Option<&TxError> {
+        self.dropped.get(sig)
+    }
+
     pub fn mempool_len(&self) -> usize {
         self.mempool.len()
     }
 
-    /// Whether a block is needed: a transaction arrived since the last block, or that block was full.
-    /// A transaction that stayed out of a finalized block (rejected, or the proposer lacked it) waits
-    /// for the next block that something else triggers, so it cannot make empty blocks forever.
+    /// Whether a block is needed: the mempool holds a valid transaction that has not yet been left
+    /// out of two blocks in a row, or the last block was full. One that arrived after the proposal
+    /// was built gets the next block at once; one left out twice (the proposers lack it) waits for a
+    /// block something else triggers, so it cannot make empty blocks forever.
     pub fn has_new_work(&self) -> bool {
         self.last_full || self.mempool.iter().any(|tx| !self.stale.contains(&tx.signatures[0]))
     }
@@ -249,8 +266,20 @@ impl Chain {
             return Err(TxError::BlockhashNotFound);
         }
         self.pending.insert(sig, wall_ms());
+        self.dropped.remove(&sig);
         self.mempool.push_back(tx);
         Ok(sig)
+    }
+
+    fn record_dropped(&mut self, sig: Signature, why: TxError) {
+        if self.dropped.insert(sig, why).is_none() {
+            self.dropped_order.push_back(sig);
+        }
+        while self.dropped_order.len() > MAX_DROPPED {
+            if let Some(old) = self.dropped_order.pop_front() {
+                self.dropped.remove(&old);
+            }
+        }
     }
 
     fn next_producer(&self) -> Pubkey {
@@ -338,21 +367,48 @@ impl Chain {
             };
             self.txs.insert(sig, record);
         }
-        // Drop what was included or can no longer be included.
-        let rt = &self.runtime;
-        let pending = &mut self.pending;
-        self.mempool.retain(|tx| {
-            let sig = tx.signatures[0];
-            let keep = !included.contains(&sig) && rt.is_recent_blockhash(&tx.message.recent_blockhash);
-            if !keep {
-                pending.remove(&sig);
-            }
-            keep
-        });
-        self.stale = self.mempool.iter().map(|tx| tx.signatures[0]).collect();
-        self.last_full = block.txs.len() >= MAX_BLOCK_TXS;
         self.blocks.push((block, cert));
+        self.last_full = self.blocks.last().is_some_and(|(b, _)| b.txs.len() >= MAX_BLOCK_TXS);
+        self.prune_mempool(&included);
         Ok(())
+    }
+
+    /// Drops from the mempool what was included, what has expired and what the new state would
+    /// reject, executing the rest in order as the next block would (skipped while the mempool holds
+    /// more than a block: those blocks come anyway and skip what fails).
+    fn prune_mempool(&mut self, included: &HashSet<Signature>) {
+        if self.mempool.is_empty() {
+            self.stale.clear();
+            self.left_out.clear();
+            return;
+        }
+        let ctx = self.next_context(self.next_producer());
+        let mut rt = (self.mempool.len() <= MAX_BLOCK_TXS).then(|| self.runtime.clone());
+        let mut left = VecDeque::with_capacity(self.mempool.len());
+        let mut dropped = Vec::new();
+        for tx in std::mem::take(&mut self.mempool) {
+            let sig = tx.signatures[0];
+            if included.contains(&sig) {
+                continue;
+            }
+            let verdict = if !self.runtime.is_recent_blockhash(&tx.message.recent_blockhash) {
+                Err(TxError::BlockhashNotFound)
+            } else {
+                rt.as_mut().map_or(Ok(()), |rt| rt.process(&ctx, &tx).map(|_| ()))
+            };
+            match verdict {
+                Ok(()) => left.push_back(tx),
+                Err(why) => dropped.push((sig, why)),
+            }
+        }
+        for (sig, why) in dropped {
+            self.pending.remove(&sig);
+            self.record_dropped(sig, why);
+        }
+        let now_left: HashSet<Signature> = left.iter().map(|tx| tx.signatures[0]).collect();
+        self.stale = now_left.intersection(&self.left_out).copied().collect();
+        self.left_out = now_left;
+        self.mempool = left;
     }
 
     /// A finalized block received from a peer while catching up. `Ok(false)`: not the next height.
