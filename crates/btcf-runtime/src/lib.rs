@@ -14,7 +14,7 @@
 pub mod instruction;
 pub mod pq;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use btcf_chain::{Bank, OutPoint};
@@ -262,12 +262,14 @@ pub struct Runtime {
     accounts: BTreeMap<Pubkey, Account>,
     /// BTCf locked by accounts waiting to become validators, or already seated. Spendable balance excludes it.
     bonds: BTreeMap<Pubkey, u64>,
-    redeems: BTreeMap<u64, RedeemRecord>,
-    ticket_owners: BTreeMap<u64, Pubkey>,
+    // Shared copy-on-write (here and `pq_keys`): rarely written, so a snapshot of the state taken
+    // for a transaction does not copy them.
+    redeems: Arc<BTreeMap<u64, RedeemRecord>>,
+    ticket_owners: Arc<BTreeMap<u64, Pubkey>>,
     /// Individual attestations not yet at quorum, with the validators that made them.
     attestations: BTreeMap<Attestation, BTreeSet<Pubkey>>,
     /// Registered ML-DSA-65 public keys: such an account only signs with ed25519 *and* ML-DSA.
-    pq_keys: BTreeMap<Pubkey, Arc<[u8]>>,
+    pq_keys: Arc<BTreeMap<Pubkey, Arc<[u8]>>>,
     /// Bitcoin key of every validator seated with one (genesis or `DeclareSigner`).
     btc_keys: BTreeMap<Pubkey, [u8; 33]>,
     /// The multisig that holds the reserve now. When the active validators change it differs
@@ -277,8 +279,13 @@ pub struct Runtime {
     retired: Option<Custody>,
     /// Recent block hashes, oldest first, with the signatures processed under each.
     recent: VecDeque<(Hash, Vec<Signature>)>,
+    /// Every signature in `recent`, for the replay check.
+    recent_sigs: HashSet<Signature>,
     slot: u64,
     timestamp: i64,
+    /// While a transaction executes: the previous value of every account it wrote, oldest first,
+    /// so that a failure rolls the accounts back without a copy of the state.
+    journal: Option<Vec<(Pubkey, Option<Account>)>>,
 }
 
 /// Accounts of the transaction being executed, with the message's signer/writable flags.
@@ -374,7 +381,7 @@ impl Runtime {
             return Err(TxError::InvalidInstructionData);
         }
         Ok(Self {
-            pq_keys,
+            pq_keys: Arc::new(pq_keys),
             btc_keys,
             custody,
             retired: None,
@@ -383,12 +390,14 @@ impl Runtime {
             bank,
             accounts: BTreeMap::new(),
             bonds: BTreeMap::new(),
-            redeems: BTreeMap::new(),
-            ticket_owners: BTreeMap::new(),
+            redeems: Arc::default(),
+            ticket_owners: Arc::default(),
             attestations: BTreeMap::new(),
             recent: VecDeque::from([(genesis_hash, Vec::new())]),
+            recent_sigs: HashSet::new(),
             slot: 0,
             timestamp: genesis.genesis_ts,
+            journal: None,
         })
     }
 
@@ -540,6 +549,22 @@ impl Runtime {
     /// unchanged and the transaction must not be included in a block. `Ok` means it is included;
     /// its instructions either all applied or were all rolled back (the fee is charged either way).
     pub fn process(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        self.run(ctx, tx, true, false)
+    }
+
+    /// [`Runtime::process`] for a transaction whose ed25519 signatures the caller has already
+    /// verified, on exactly these bytes (ML-DSA signatures, which depend on the state, are still
+    /// checked here).
+    pub fn process_verified(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        self.run(ctx, tx, true, true)
+    }
+
+    /// What [`Runtime::process`] would return, leaving the state unchanged (preflight).
+    pub fn simulate(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        self.run(ctx, tx, false, false)
+    }
+
+    fn run(&mut self, ctx: &BlockContext, tx: &Transaction, commit: bool, verified: bool) -> Result<Receipt, TxError> {
         let size = bincode::serialized_size(tx).map_err(|_| TxError::Malformed)?;
         if size as usize > MAX_TX_SIZE {
             return Err(TxError::TooLarge);
@@ -566,7 +591,7 @@ impl Runtime {
             }
         }
         let decoded = decode(tx)?;
-        if tx.verify().is_err() {
+        if !verified && tx.verify().is_err() {
             return Err(TxError::InvalidSignature);
         }
         let pq_signatures = self.verify_pq(tx, &decoded, num_signers)?;
@@ -576,7 +601,7 @@ impl Runtime {
             .iter()
             .position(|(h, _)| *h == tx.message.recent_blockhash)
             .ok_or(TxError::BlockhashNotFound)?;
-        if self.recent.iter().any(|(_, sigs)| sigs.contains(&signature)) {
+        if self.recent_sigs.contains(&signature) {
             return Err(TxError::AlreadyProcessed);
         }
 
@@ -589,22 +614,31 @@ impl Runtime {
         let system = is_system(&decoded);
         let fee = if system { 0 } else { self.fee_per_signature.saturating_mul((num_signers + pq_signatures) as u64) };
 
-        let mut next = self.clone_for_tx();
+        if fee > 0 && (!keys.is_writable(0) || self.account(&keys.keys[0]).btcf < fee) {
+            return Err(TxError::InsufficientFundsForFee);
+        }
+
+        // Executed in place: a failure restores the snapshot and undoes the journal.
+        let before = self.snapshot();
+        self.journal = Some(Vec::new());
         if fee > 0 {
             let payer = keys.keys[0];
-            if !keys.is_writable(0) || next.account(&payer).btcf < fee {
-                return Err(TxError::InsufficientFundsForFee);
+            let charged = self
+                .debit(&payer, fee, 0)
+                .and_then(|()| self.bank.collect_fee(ctx.producer, fee).map_err(|_| TxError::InsufficientFundsForFee));
+            if let Err(e) = charged {
+                self.rollback(before, 0);
+                return Err(e);
             }
-            next.debit(&payer, fee, 0)?;
-            next.bank.collect_fee(ctx.producer, fee).map_err(|_| TxError::InsufficientFundsForFee)?;
         }
-        let after_fee = next.clone_for_tx();
+        let after_fee = self.snapshot();
+        let mark = self.journal.as_ref().map_or(0, Vec::len);
 
         let mut logs = Vec::new();
         let mut status = Ok(());
         for (ix, data) in tx.message.instructions.iter().zip(&decoded) {
             let ix = Ix { keys: &keys, accounts: &ix.accounts };
-            if let Err(e) = next.execute(ctx, &ix, data, &mut logs) {
+            if let Err(e) = self.execute(ctx, &ix, data, &mut logs) {
                 status = Err(e);
                 break;
             }
@@ -612,14 +646,56 @@ impl Runtime {
         if let Err(e) = status.clone() {
             if system {
                 // Nobody paid for a failed federation transaction: drop it.
+                self.rollback(before, 0);
                 return Err(e);
             }
-            next = after_fee;
+            self.rollback(after_fee, mark);
             logs.push(format!("failed: {e:?}"));
         }
-        next.recent[recent].1.push(signature);
-        *self = next;
+        if commit {
+            self.journal = None;
+            self.recent[recent].1.push(signature);
+            self.recent_sigs.insert(signature);
+        } else {
+            self.rollback(before, 0);
+        }
         Ok(Receipt { signature, fee, status, logs })
+    }
+
+    /// A copy of the state without its large parts (accounts, recent signatures, journal), which
+    /// [`Runtime::rollback`] keeps from the live state.
+    fn snapshot(&mut self) -> Self {
+        let accounts = std::mem::take(&mut self.accounts);
+        let recent = std::mem::take(&mut self.recent);
+        let recent_sigs = std::mem::take(&mut self.recent_sigs);
+        let journal = self.journal.take();
+        let snap = self.clone();
+        self.accounts = accounts;
+        self.recent = recent;
+        self.recent_sigs = recent_sigs;
+        self.journal = journal;
+        snap
+    }
+
+    /// Back to `snap` (taken when the journal held `mark` entries): accounts written since are
+    /// restored from the journal, everything else from the snapshot. Ends the journal at 0.
+    fn rollback(&mut self, snap: Self, mark: usize) {
+        let mut journal = self.journal.take().unwrap_or_default();
+        while journal.len() > mark {
+            let (key, prev) = journal.pop().expect("longer than mark");
+            match prev {
+                Some(a) => self.accounts.insert(key, a),
+                None => self.accounts.remove(&key),
+            };
+        }
+        let accounts = std::mem::take(&mut self.accounts);
+        let recent = std::mem::take(&mut self.recent);
+        let recent_sigs = std::mem::take(&mut self.recent_sigs);
+        *self = snap;
+        self.accounts = accounts;
+        self.recent = recent;
+        self.recent_sigs = recent_sigs;
+        self.journal = (mark > 0).then_some(journal);
     }
 
     /// Closes block `ctx` whose hash is `block_hash`: it becomes the latest recent blockhash.
@@ -628,33 +704,39 @@ impl Runtime {
         self.timestamp = self.timestamp.max(ctx.timestamp);
         self.recent.push_back((block_hash, Vec::new()));
         while self.recent.len() > MAX_RECENT_BLOCKHASHES {
-            self.recent.pop_front();
+            if let Some((_, sigs)) = self.recent.pop_front() {
+                for s in &sigs {
+                    self.recent_sigs.remove(s);
+                }
+            }
         }
     }
 
-    fn clone_for_tx(&self) -> Self {
-        self.clone()
+    /// The only way accounts change: the journal keeps the previous value for a rollback.
+    fn set_account(&mut self, key: &Pubkey, a: Account) {
+        let prev = if a == Account::default() { self.accounts.remove(key) } else { self.accounts.insert(*key, a) };
+        if let Some(j) = &mut self.journal {
+            j.push((*key, prev));
+        }
     }
 
     fn credit(&mut self, key: &Pubkey, btcf: u64, sbtcf: u64) -> Result<(), TxError> {
-        let a = self.accounts.entry(*key).or_default();
-        a.btcf = a.btcf.checked_add(btcf).ok_or(TxError::Bank("Overflow".into()))?;
-        a.sbtcf = a.sbtcf.checked_add(sbtcf).ok_or(TxError::Bank("Overflow".into()))?;
+        let a = self.account(key);
+        let a = Account {
+            btcf: a.btcf.checked_add(btcf).ok_or(TxError::Bank("Overflow".into()))?,
+            sbtcf: a.sbtcf.checked_add(sbtcf).ok_or(TxError::Bank("Overflow".into()))?,
+        };
+        self.set_account(key, a);
         Ok(())
     }
 
     fn debit(&mut self, key: &Pubkey, btcf: u64, sbtcf: u64) -> Result<(), TxError> {
-        let a = self.accounts.get(key).copied().unwrap_or_default();
+        let a = self.account(key);
         let bond = self.bonds.get(key).copied().unwrap_or(0);
         if a.btcf < btcf || a.sbtcf < sbtcf || a.btcf - btcf < bond {
             return Err(TxError::InsufficientBalance);
         }
-        let a = Account { btcf: a.btcf - btcf, sbtcf: a.sbtcf - sbtcf };
-        if a == Account::default() {
-            self.accounts.remove(key);
-        } else {
-            self.accounts.insert(*key, a);
-        }
+        self.set_account(key, Account { btcf: a.btcf - btcf, sbtcf: a.sbtcf - sbtcf });
         Ok(())
     }
 
@@ -694,7 +776,7 @@ impl Runtime {
                     }
                     let (id, r) = self.bank.request_redeem(now, *amount, *min_sats_out)?;
                     self.debit(&owner, *amount, 0)?;
-                    self.redeems.insert(
+                    Arc::make_mut(&mut self.redeems).insert(
                         id,
                         RedeemRecord { owner, payout_sats: r.payout_sats, script_pubkey: script_pubkey.clone() },
                     );
@@ -703,7 +785,7 @@ impl Runtime {
                 BankInstruction::SettleRedeem { id, btc_txid } => {
                     let by = ix.attesters(0)?;
                     let payout = self.bank.settle_redeem(*id, &by)?;
-                    self.redeems.remove(id);
+                    Arc::make_mut(&mut self.redeems).remove(id);
                     self.forget_redeem(*id);
                     logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", txid_hex(btc_txid)));
                 }
@@ -715,7 +797,7 @@ impl Runtime {
                         _ => {}
                     }
                     let (minted, payout) = self.bank.refund_redeem(now, *id, &by)?;
-                    self.redeems.remove(id);
+                    Arc::make_mut(&mut self.redeems).remove(id);
                     self.forget_redeem(*id);
                     self.credit(&owner, minted, 0)?;
                     logs.push(format!("redeem #{id} refunded: {payout} sats -> {minted} fsat"));
@@ -739,7 +821,7 @@ impl Runtime {
                     }
                     let (id, r) = self.bank.request_unstake(now, *shares, *min_assets_out)?;
                     self.debit(&owner, 0, *shares)?;
-                    self.ticket_owners.insert(id, owner);
+                    Arc::make_mut(&mut self.ticket_owners).insert(id, owner);
                     logs.push(format!("unstake ticket #{id}: {} fsat unlocked at {}", r.assets, r.unlock_ts));
                 }
                 BankInstruction::ClaimUnstake { ticket } => {
@@ -750,7 +832,7 @@ impl Runtime {
                         _ => {}
                     }
                     let amount = self.bank.claim_unstake(now, *ticket)?;
-                    self.ticket_owners.remove(ticket);
+                    Arc::make_mut(&mut self.ticket_owners).remove(ticket);
                     self.credit(&owner, amount, 0)?;
                     logs.push(format!("ticket #{ticket} claimed: {amount} fsat"));
                 }
@@ -765,7 +847,7 @@ impl Runtime {
                     // Possession of the key was proven before execution (`verify_pq`).
                     ix.expect_len(1)?;
                     let who = ix.signer(0)?;
-                    self.pq_keys.insert(who, Arc::from(key.as_slice()));
+                    Arc::make_mut(&mut self.pq_keys).insert(who, Arc::from(key.as_slice()));
                     logs.push(format!("{who} is protected by ML-DSA-65: ed25519 alone no longer signs for it"));
                 }
                 BankInstruction::Join => {
@@ -866,7 +948,7 @@ impl Runtime {
                     match self.attest(Attestation::Settle { id: *id, btc_txid: *btc_txid }, validator)? {
                         Some(by) => {
                             let payout = self.bank.settle_redeem(*id, &by)?;
-                            self.redeems.remove(id);
+                            Arc::make_mut(&mut self.redeems).remove(id);
                             self.forget_redeem(*id);
                             logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", txid_hex(btc_txid)));
                         }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use btcf_runtime::{BlockContext, Genesis, Hash, Pubkey, Receipt, Runtime, Signature, Transaction, TxError};
+use sha2::{Digest, Sha256};
 
 use crate::consensus::App;
 use crate::types::{Block, BlockHeader, Certificate, PqKeys};
@@ -22,6 +23,18 @@ pub const MAX_CLOCK_DRIFT: i64 = 10;
 const MAX_RECORD: usize = 64 << 20;
 /// Dropped transactions remembered for their status, at most.
 const MAX_DROPPED: usize = 10_000;
+/// Signatures to verify in a block from which the work is split across threads.
+const PARALLEL_VERIFY_FROM: usize = 64;
+
+/// A mempool transaction: when it arrived, and a digest of its bytes (whose signatures were verified).
+struct Pending {
+    received_ms: u64,
+    digest: [u8; 32],
+}
+
+fn digest(tx: &Transaction) -> [u8; 32] {
+    Sha256::digest(bincode::serialize(tx).expect("a transaction always encodes")).into()
+}
 
 pub fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -83,7 +96,7 @@ pub struct Chain {
     txs: HashMap<Signature, TxRecord>,
     by_address: HashMap<Pubkey, Vec<Signature>>,
     mempool: VecDeque<Transaction>,
-    pending: HashMap<Signature, u64>,
+    pending: HashMap<Signature, Pending>,
     /// Blocks already executed at the next height (proposals), by hash.
     executed: HashMap<Hash, (Runtime, Vec<Receipt>)>,
     /// Valid mempool transactions left out of the last two finalized blocks: they had their chance
@@ -258,14 +271,15 @@ impl Chain {
             return Err(TxError::Bank("MempoolFull".into()));
         }
         if preflight {
-            let mut rt = self.runtime.clone();
-            rt.process(&self.next_context(self.next_producer()), &tx)?;
+            let ctx = self.next_context(self.next_producer());
+            self.runtime.simulate(&ctx, &tx)?;
         } else if tx.verify().is_err() {
             return Err(TxError::InvalidSignature);
         } else if !self.runtime.is_recent_blockhash(&tx.message.recent_blockhash) {
             return Err(TxError::BlockhashNotFound);
         }
-        self.pending.insert(sig, wall_ms());
+        // Its ed25519 signatures are verified: blocks carrying these very bytes skip that.
+        self.pending.insert(sig, Pending { received_ms: wall_ms(), digest: digest(&tx) });
         self.dropped.remove(&sig);
         self.mempool.push_back(tx);
         Ok(sig)
@@ -296,6 +310,27 @@ impl Chain {
 
     // ---------------------------------------------------------------- blocks
 
+    /// Whether this node already verified the ed25519 signatures of exactly these bytes (mempool).
+    fn admitted(&self, tx: &Transaction) -> bool {
+        tx.signatures.first().and_then(|s| self.pending.get(s)).is_some_and(|p| p.digest == digest(tx))
+    }
+
+    /// Verifies the ed25519 signatures of the transactions not [`Chain::admitted`], in parallel.
+    fn verify_unseen(&self, txs: &[Transaction]) -> bool {
+        let unseen: Vec<&Transaction> = txs.iter().filter(|tx| !self.admitted(tx)).collect();
+        if unseen.len() < PARALLEL_VERIFY_FROM {
+            return unseen.iter().all(|tx| tx.verify().is_ok());
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+        std::thread::scope(|s| {
+            let parts: Vec<_> = unseen
+                .chunks(unseen.len().div_ceil(threads))
+                .map(|part| s.spawn(move || part.iter().all(|tx| tx.verify().is_ok())))
+                .collect();
+            parts.into_iter().all(|p| p.join().unwrap_or(false))
+        })
+    }
+
     fn execute(&self, block: &Block) -> Result<(Runtime, Vec<Receipt>), &'static str> {
         let h = &block.header;
         if h.height != self.height() + 1 {
@@ -316,11 +351,14 @@ impl Chain {
         if h.tx_root != Block::tx_root(&block.txs) {
             return Err("transaction root mismatch");
         }
+        if !self.verify_unseen(&block.txs) {
+            return Err("contains an invalid signature");
+        }
         let ctx = BlockContext { slot: h.height, timestamp: h.timestamp, producer: h.producer };
         let mut rt = self.runtime.clone();
         let mut receipts = Vec::with_capacity(block.txs.len());
         for tx in &block.txs {
-            receipts.push(rt.process(&ctx, tx).map_err(|_| "contains a rejected transaction")?);
+            receipts.push(rt.process_verified(&ctx, tx).map_err(|_| "contains a rejected transaction")?);
         }
         if rt.state_hash() != h.state_hash {
             return Err("state hash mismatch");
@@ -356,7 +394,7 @@ impl Chain {
             for key in &tx.message.account_keys {
                 self.by_address.entry(*key).or_default().push(sig);
             }
-            let received_ms = self.pending.remove(&sig);
+            let received_ms = self.pending.remove(&sig).map(|p| p.received_ms);
             let record = TxRecord {
                 slot: height,
                 block_time: block.header.timestamp,
@@ -394,7 +432,7 @@ impl Chain {
             let verdict = if !self.runtime.is_recent_blockhash(&tx.message.recent_blockhash) {
                 Err(TxError::BlockhashNotFound)
             } else {
-                rt.as_mut().map_or(Ok(()), |rt| rt.process(&ctx, &tx).map(|_| ()))
+                rt.as_mut().map_or(Ok(()), |rt| rt.process_verified(&ctx, &tx).map(|_| ()))
             };
             match verdict {
                 Ok(()) => left.push_back(tx),
@@ -432,7 +470,8 @@ impl App for Chain {
             if txs.len() == MAX_BLOCK_TXS {
                 break;
             }
-            if let Ok(r) = rt.process(&ctx, tx) {
+            // Mempool transactions had their ed25519 signatures verified on admission.
+            if let Ok(r) = rt.process_verified(&ctx, tx) {
                 txs.push(tx.clone());
                 receipts.push(r);
             }

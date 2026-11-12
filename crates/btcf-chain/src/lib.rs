@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use btcf_core::quorum::threshold;
 use btcf_core::{EpochReport, Ledger, Params, RedeemReceipt, UnstakeReceipt, EPOCH_SECONDS, MAX_VALIDATORS, UNIT};
@@ -129,7 +130,8 @@ pub struct Bank<V = u64> {
     balances: BTreeMap<V, u64>,
     redeems: BTreeMap<RedeemId, u64>,
     tickets: BTreeMap<TicketId, Ticket>,
-    deposits: BTreeSet<OutPoint>,
+    /// Every credited deposit: it only grows, so copies of the bank share it until one credits.
+    deposits: Arc<BTreeSet<OutPoint>>,
     next_redeem_id: RedeemId,
     next_ticket_id: TicketId,
 }
@@ -145,7 +147,7 @@ impl<V: ValidatorId> Bank<V> {
             candidates: BTreeMap::new(),
             redeems: BTreeMap::new(),
             tickets: BTreeMap::new(),
-            deposits: BTreeSet::new(),
+            deposits: Arc::default(),
             next_redeem_id: 0,
             next_ticket_id: 0,
         })
@@ -272,7 +274,7 @@ impl<V: ValidatorId> Bank<V> {
         let points = self.awarded(attesters)?;
         self.ledger = ledger;
         self.validators = points;
-        self.deposits.insert(outpoint);
+        Arc::make_mut(&mut self.deposits).insert(outpoint);
         Ok(receipt)
     }
 

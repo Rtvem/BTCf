@@ -127,6 +127,37 @@ fn refs(k: &[Keypair]) -> Vec<&Keypair> {
 }
 
 #[test]
+fn simulation_leaves_the_state_unchanged_and_a_failed_instruction_only_costs_the_fee() {
+    let mut c = Chain::new(4);
+    let (alice, bob, carol) = (Keypair::new_from_array([50; 32]), Keypair::new_from_array([51; 32]), Keypair::new_from_array([52; 32]));
+    c.deposit(&alice.pubkey(), UNIT);
+    let ctx = c.ctx();
+    let before = c.rt.clone();
+
+    // A success, a failure inside the instructions (fee charged), a rejection: none changes anything.
+    let ok = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice]);
+    let half = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000), ix::transfer(&alice.pubkey(), &carol.pubkey(), 2 * UNIT)], &[&alice]);
+    let broke = c.tx(&[ix::transfer(&bob.pubkey(), &alice.pubkey(), 1)], &[&bob]);
+    assert_eq!(c.rt.simulate(&ctx, &ok).unwrap().status, Ok(()));
+    assert!(c.rt.simulate(&ctx, &half).unwrap().status.is_err());
+    assert_eq!(c.rt.simulate(&ctx, &broke), Err(TxError::InsufficientFundsForFee));
+    assert_eq!(c.rt, before, "simulation wrote nothing");
+    assert_eq!(c.rt.state_hash(), before.state_hash());
+
+    // Processed for real: the first transfer of `half` is rolled back with the failing one, the fee stays.
+    let r = c.rt.process(&ctx, &half).unwrap();
+    assert!(r.status.is_err());
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, UNIT - 5);
+    assert_eq!(c.rt.account(&bob.pubkey()), Account::default());
+    assert!(!c.rt.accounts().contains_key(&carol.pubkey()), "no empty account stored");
+    c.rt.check_invariants().unwrap();
+    // The same signature cannot be processed twice, and the simulation knows it.
+    assert_eq!(c.rt.simulate(&ctx, &half), Err(TxError::AlreadyProcessed));
+    assert_eq!(c.rt.process(&ctx, &ok).unwrap().status, Ok(()));
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 1_000);
+}
+
+#[test]
 fn a_transfer_pays_its_fee_in_btcf_to_the_block_producer() {
     let mut c = Chain::new(4);
     let (alice, bob) = (Keypair::new_from_array([50; 32]), Keypair::new_from_array([51; 32]));

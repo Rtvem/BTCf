@@ -63,7 +63,7 @@ encore de signature post-quantique : la caisse reste un multisig secp256k1 (voir
 
 **Blocs.** Finalité BFT en un bloc. Une hauteur ne démarre que s'il y a des transactions (sinon un bloc vide par
 minute, pour montrer que le réseau vit) : une chaîne inactive ne grossit presque pas. Mesure locale (4 nœuds sur une
-même machine de 6 Go, transferts ed25519) : 4 000 transferts finalisés en 3,1 s, environ 1 300 tx/s
+même machine de 6 Go, transferts ed25519) : 4 000 transferts finalisés en 1,8 s, environ 2 200 tx/s
 (`cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`).
 
 **Réseau local** (WSL/Linux) : `scripts/localnet.sh start` lance 4 validateurs, un `bitcoind` regtest isolé, un pont
@@ -108,12 +108,13 @@ Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isol�
 
 Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validateurs :
 
-- 98 tests Rust du workspace, modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
+- 100 tests Rust du workspace, modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
   (`apps/web/e2e.mjs`) : émission, transfert, staking, rachat, candidature de validateur ;
 - de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`) : émission par une
   transaction, rachat payé par le multisig, départ d'un validateur, déplacement de la réserve vers le multisig
   3-sur-3 des autres, puis rachat et émission sur la nouvelle adresse, réserve Bitcoin égale aux comptes ;
-- environ 1 300 transferts par seconde (4 nœuds sur une machine), finalité médiane environ 430 ms ;
+- environ 2 200 transferts par seconde (4 nœuds sur une machine ; la limite est désormais l'admission, une
+  requête HTTP par transaction), finalité médiane environ 430 ms ;
 - chaîne au repos : un bloc vide par minute (environ 15 Mo par jour, surtout les signatures ML-DSA) ;
 - binaires (release, Linux x86-64) : `btcf-node` 3,4 Mo, `btcf` 1,4 Mo, `btcf-bridge` 5,2 Mo.
 
