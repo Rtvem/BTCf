@@ -152,7 +152,7 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
         }
         "getTransaction" => {
             let sig = sig_from(param(params, 0).ok_or_else(|| invalid("expected a signature"))?)?;
-            Ok(match chain.tx(&sig).map(|r| (r, chain.transaction(r))) {
+            Ok(match chain.tx(&sig).and_then(|r| chain.transaction(r).map(|tx| (r, tx))) {
                 None => Value::Null,
                 Some((r, tx)) => json!({
                     "slot": r.slot,
@@ -194,8 +194,8 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                     "producer": b.header.producer.to_string(),
                     "stateHash": b.header.state_hash.to_string(),
                     // Null where the certificate is not kept (a descendant certifies the block).
-                    "round": c.map(|c| c.round),
-                    "commitSignatures": c.map(|c| c.votes.len()),
+                    "round": c.as_ref().map(|c| c.round),
+                    "commitSignatures": c.as_ref().map(|c| c.votes.len()),
                     "signatures": b.txs.iter().map(|t| t.signatures[0].to_string()).collect::<Vec<_>>(),
                 }),
             })
@@ -348,6 +348,9 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
             let last = chain.block(slot).map(|(b, _)| b.header.producer.to_string());
             Ok(json!({
                 "slot": slot,
+                // Blocks below `firstBlock` are pruned; transactions before `snapshotBase` are not indexed.
+                "firstBlock": chain.first_block(),
+                "snapshotBase": chain.base(),
                 "timestamp": rt.timestamp(),
                 "validators": validators.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
                 "quorum": 2 * n / 3 + 1,

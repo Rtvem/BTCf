@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use btcf_core::UNIT;
-use btcf_node::chain::CHECKPOINT;
+use btcf_node::chain::{Storage, CHECKPOINT};
 use btcf_node::client::RpcClient;
 use btcf_node::consensus::Timeouts;
 use btcf_node::node::{Config, Handle, Node};
@@ -26,6 +26,8 @@ struct Net {
     dirs: Vec<PathBuf>,
     handles: Vec<Option<Handle>>,
     idle_block_ms: Option<u64>,
+    /// Storage of each validator (default unless a test changes it before they start).
+    storage: Vec<Storage>,
 }
 
 fn listener() -> TcpListener {
@@ -34,6 +36,11 @@ fn listener() -> TcpListener {
 
 impl Net {
     fn start(n: usize, idle_block_ms: Option<u64>) -> Self {
+        Self::start_with(vec![Storage::default(); n], idle_block_ms)
+    }
+
+    fn start_with(storage: Vec<Storage>, idle_block_ms: Option<u64>) -> Self {
+        let n = storage.len();
         let keys: Vec<Keypair> = (0..n).map(|i| Keypair::new_from_array([40 + i as u8; 32])).collect();
         let genesis = Genesis {
             genesis_ts: btcf_node::chain::wall_secs() - 5,
@@ -52,7 +59,7 @@ impl Net {
         let p2p: Vec<_> = p2p_l.iter().map(|l| l.local_addr().unwrap()).collect();
         let rpc: Vec<_> = rpc_l.iter().map(|l| l.local_addr().unwrap()).collect();
         let dirs: Vec<PathBuf> = (0..n).map(|i| base.join(format!("v{i}"))).collect();
-        let mut net = Net { genesis, keys, p2p, rpc, dirs, handles: Vec::new(), idle_block_ms };
+        let mut net = Net { genesis, keys, p2p, rpc, dirs, handles: Vec::new(), idle_block_ms, storage };
         for (i, (p, r)) in p2p_l.into_iter().zip(rpc_l).enumerate() {
             let h = net.spawn(i, p, r);
             net.handles.push(Some(h));
@@ -61,18 +68,25 @@ impl Net {
     }
 
     fn spawn(&self, i: usize, p2p: TcpListener, rpc: TcpListener) -> Handle {
+        self.spawn_node(&self.keys[i], self.dirs[i].clone(), p2p, rpc, self.storage[i], None)
+    }
+
+    fn spawn_node(&self, key: &Keypair, dir: PathBuf, p2p: TcpListener, rpc: TcpListener, storage: Storage, trust: Option<(u64, btcf_runtime::Hash)>) -> Handle {
+        let me = p2p.local_addr().unwrap();
         Node::spawn(Config {
             genesis: self.genesis.clone(),
-            key: self.keys[i].insecure_clone().into(),
-            data_dir: Some(self.dirs[i].clone()),
+            key: key.insecure_clone().into(),
+            data_dir: Some(dir),
             p2p,
-            peers: self.p2p.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| *a).collect(),
+            peers: self.p2p.iter().filter(|a| **a != me).copied().collect(),
             rpc: Some(rpc),
             web_dir: None,
             timeouts: Timeouts { propose: (800, 200), prevote: (300, 100), precommit: (300, 100), rebroadcast: 500 },
             block_ms: 100,
             idle_block_ms: self.idle_block_ms,
             bridge: None,
+            storage,
+            trust,
         })
         .unwrap()
     }
@@ -350,4 +364,42 @@ fn throughput() {
         total as f64 / done.as_secs_f64()
     );
     assert_eq!(refused, 0);
+}
+
+#[test]
+fn a_pruning_validator_keeps_up_and_a_fresh_node_starts_from_a_trusted_snapshot() {
+    // Snapshots every 32 blocks (instead of 1024) to keep the test short; validator 0 prunes.
+    let every = 32;
+    let mut storage = vec![Storage { every, ..Storage::default() }; 4];
+    storage[0].prune = true;
+    let net = Net::start_with(storage, None);
+    net.wait_slot(0, 2 * every + 4);
+    let network = net.client(0).call("btcf_getNetwork", json!([])).unwrap();
+    assert!(network["firstBlock"].as_u64().unwrap() > every, "{network}");
+    assert!(net.block(0, 3).is_null(), "pruned");
+    assert!(!net.block(1, 3).is_null(), "kept by the others");
+
+    // The trusted anchor: the hash of a snapshot height, read from a node one trusts.
+    // The latest snapshot height: nodes keep the last two snapshots, so it stays available a while.
+    let anchor = net.client(1).slot().unwrap() / every * every;
+    let hash: btcf_runtime::Hash = net.block(1, anchor)["blockhash"].as_str().unwrap().parse().unwrap();
+    let observer = Keypair::new_from_array([99; 32]);
+    let dir = net.dirs[0].parent().unwrap().join("observer");
+    let rpc = listener();
+    let rpc_addr = rpc.local_addr().unwrap();
+    let h = net.spawn_node(&observer, dir, listener(), rpc, Storage { every, ..Storage::default() }, Some((anchor, hash)));
+    let client = RpcClient::from_addr(rpc_addr);
+    let start = Instant::now();
+    let target = net.client(1).slot().unwrap() + 2;
+    while client.slot().unwrap_or(0) < target {
+        assert!(start.elapsed() < Duration::from_secs(60), "the observer is stuck at {:?}", client.slot());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mine = client.call("getBlock", json!([target])).unwrap();
+    assert_eq!(mine["blockhash"], net.block(1, target)["blockhash"]);
+    assert_eq!(mine["stateHash"], net.block(1, target)["stateHash"]);
+    let observed = client.call("btcf_getNetwork", json!([])).unwrap();
+    assert_eq!(observed["snapshotBase"].as_u64().unwrap() % every, 0);
+    assert!(client.call("getBlock", json!([1])).unwrap().is_null(), "it never had the blocks before the snapshot");
+    h.stop();
 }

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 btcf-core = { path = "../btcf-core" }
-btcf-chain = { path = "../btcf-chain" }
+btcf-chain = { path = "../btcf-chain", features = ["serde"] }
 # Solana SDK components: addresses, ed25519 keys and signatures, the legacy transaction wire format.
 solana-pubkey = { version = "4", features = ["serde"] }
 solana-signature = { version = "3", features = ["serde", "verify"] }
@@ -19,7 +19,7 @@ solana-transaction = { version = "6", features = ["serde", "verify"] }
 solana-instruction = { version = "4", features = ["serde"] }
 # ML-DSA (NIST FIPS 204) post-quantum signatures, pure Rust, MIT OR Apache-2.0.
 fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1.3"
 sha2 = "0.10"
 

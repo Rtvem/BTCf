@@ -4,6 +4,7 @@
 //! btcf-node genesis --validators 4 --out .localnet [--fee 1000]
 //! btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json --p2p 127.0.0.1:9100 \
 //!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 400] [--idle-block-ms 60000] [--bridge .localnet/bridge.json]
+//!               [--prune | --archive] [--trust-block HEIGHT:HASH]
 //! ```
 //!
 //! Local test networks only: the genesis is created with freshly generated keys, and the Bitcoin
@@ -86,6 +87,25 @@ fn run(args: &Args) -> Result<(), String> {
     let block_ms: u64 = args.value("--block-ms").unwrap_or("400".into()).parse().map_err(|_| "--block-ms: integer")?;
     // An idle chain does not grow: an empty block at most every minute (0: a block every --block-ms).
     let idle: u64 = args.value("--idle-block-ms").unwrap_or("60000".into()).parse().map_err(|_| "--idle-block-ms: integer")?;
+    // Restart from the last state snapshot (default); --archive replays everything and indexes every
+    // transaction; --prune drops the blocks older than the last snapshot.
+    let archive = args.0.iter().any(|a| a == "--archive");
+    let prune = args.0.iter().any(|a| a == "--prune");
+    if archive && prune {
+        return Err("--archive and --prune exclude each other".into());
+    }
+    let trust = match args.value("--trust-block") {
+        None => None,
+        Some(v) => {
+            let (h, hash) = v.split_once(':').ok_or("--trust-block HEIGHT:HASH")?;
+            let h: u64 = h.parse().map_err(|_| "--trust-block: height")?;
+            let hash: btcf_runtime::Hash = hash.parse().map_err(|_| "--trust-block: base58 block hash")?;
+            if h == 0 || h % btcf_node::chain::SNAPSHOT_EVERY != 0 {
+                return Err(format!("--trust-block: snapshots exist every {} blocks", btcf_node::chain::SNAPSHOT_EVERY));
+            }
+            Some((h, hash))
+        }
+    };
     let handle = Node::spawn(Config {
         genesis,
         key: key.duplicate(),
@@ -101,6 +121,8 @@ fn run(args: &Args) -> Result<(), String> {
             Some(p) => Some(btcf_node::bridge::BridgeConfig::load(std::path::Path::new(&p))?),
             None => None,
         },
+        storage: btcf_node::chain::Storage { snapshots: !archive, prune, ..Default::default() },
+        trust,
     })
     .map_err(|e| e.to_string())?;
     let pq = if key.pq.is_some() { "ed25519 + ML-DSA-65" } else { "ed25519" };

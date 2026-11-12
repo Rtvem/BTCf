@@ -128,6 +128,8 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
                 // As deployed: blocks only for transactions, an empty one at most every minute.
                 idle_block_ms: Some(60_000),
                 bridge: Some(cfg.clone()),
+                storage: Default::default(),
+                trust: None,
             })
             .unwrap(),
         );

@@ -7,6 +7,11 @@ license.workspace = true
 
 [dependencies]
 btcf-core = { path = "../btcf-core" }
+# Optional: state snapshots of the node.
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+
+[features]
+serde = ["dep:serde", "btcf-core/serde"]
 
 [dev-dependencies]
 serde_json = "1"

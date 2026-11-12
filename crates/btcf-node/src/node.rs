@@ -13,10 +13,15 @@ use std::time::{Duration, Instant};
 
 use btcf_runtime::{Genesis, Hash, Pubkey, Transaction, TxError};
 
-use crate::chain::{wall_secs, Chain, ChainError, Clock, CHECKPOINT};
+use crate::chain::{wall_secs, Chain, ChainError, Clock, Storage, CHECKPOINT};
 use crate::consensus::{Consensus, Output, Timeout, Timeouts};
 use crate::net::{encode, ConnId, NetEvent, Network, PeerSender};
 use crate::types::{Identity, Message};
+
+/// Size of a snapshot part on the wire (frames are capped at 16 MB).
+const SNAPSHOT_PART: usize = 4 << 20;
+/// Parts of a snapshot, at most (2 GB).
+const MAX_SNAPSHOT_PARTS: u32 = 512;
 
 pub struct Config {
     pub genesis: Genesis,
@@ -39,6 +44,11 @@ pub struct Config {
     pub idle_block_ms: Option<u64>,
     /// Bitcoin side, for `btcf_getDepositAddress` / `btcf_getReserve`.
     pub bridge: Option<crate::bridge::BridgeConfig>,
+    /// Snapshots and pruning of the history on disk.
+    pub storage: Storage,
+    /// A fresh node starts from a peer's snapshot of this block (height, hash), obtained from a
+    /// source it trusts, instead of replaying the chain from genesis.
+    pub trust: Option<(u64, Hash)>,
 }
 
 pub enum Event {
@@ -103,13 +113,16 @@ pub struct Node {
     /// Milliseconds from the start of a height to its finalization, for the last blocks.
     pub finality_ms: VecDeque<u64>,
     network: Option<Network>,
+    trust: Option<(u64, Hash)>,
+    /// Parts of the trusted snapshot received so far.
+    snapshot_parts: Vec<Option<Vec<u8>>>,
 }
 
 impl Node {
-    pub fn new(genesis: Genesis, key: Identity, data_dir: Option<PathBuf>, timeouts: Timeouts, block_ms: u64, clock: Clock) -> Result<Self, ChainError> {
+    pub fn new(genesis: Genesis, key: Identity, data_dir: Option<PathBuf>, storage: Storage, timeouts: Timeouts, block_ms: u64, clock: Clock) -> Result<Self, ChainError> {
         let me = key.pubkey();
         let chain = match &data_dir {
-            Some(dir) => Chain::open(genesis, me, clock, dir)?,
+            Some(dir) => Chain::open_with(genesis, me, clock, dir, storage)?,
             None => Chain::new(genesis, me, clock)?,
         };
         // At rest after the last finalized block: the first height starts like any other (`advance`).
@@ -132,13 +145,16 @@ impl Node {
             height_started: Instant::now(),
             finality_ms: VecDeque::new(),
             network: None,
+            trust: None,
+            snapshot_parts: Vec::new(),
         })
     }
 
     /// Starts the node's threads: P2P, RPC (if configured) and the core loop.
     pub fn spawn(cfg: Config) -> Result<Handle, ChainError> {
         let registry = cfg.data_dir.as_ref().map(|d| d.join("deposit-recipients.json"));
-        let mut node = Node::new(cfg.genesis, cfg.key, cfg.data_dir, cfg.timeouts, cfg.block_ms, Box::new(wall_secs))?;
+        let mut node = Node::new(cfg.genesis, cfg.key, cfg.data_dir, cfg.storage, cfg.timeouts, cfg.block_ms, Box::new(wall_secs))?;
+        node.trust = cfg.trust;
         node.bridge = cfg.bridge.map(|b| crate::bridge::NodeBridge::new(b, registry));
         node.idle_block_ms = cfg.idle_block_ms;
         let (tx, rx) = mpsc::channel::<Event>();
@@ -231,7 +247,11 @@ impl Node {
         let h = self.peer_heights.entry(conn).or_insert(0);
         *h = (*h).max(committed);
         if committed > self.chain.height() {
-            self.request_sync(conn, false);
+            match self.trust {
+                // A fresh node anchored on a trusted block takes the state at that block from a peer.
+                Some((h, _)) if self.chain.height() == 0 && committed >= h => self.request_snapshot(conn, h),
+                _ => self.request_sync(conn, false),
+            }
         }
     }
 
@@ -243,6 +263,38 @@ impl Node {
         self.last_sync = Some(now);
         let from = self.chain.height() + 1;
         self.send_to(conn, &Message::SyncRequest { from });
+    }
+
+    fn request_snapshot(&mut self, conn: ConnId, height: u64) {
+        let now = Instant::now();
+        if self.last_sync.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        self.last_sync = Some(now);
+        self.snapshot_parts.clear();
+        self.send_to(conn, &Message::SnapshotRequest { height });
+    }
+
+    fn on_snapshot_part(&mut self, conn: ConnId, height: u64, index: u32, total: u32, bytes: Vec<u8>) {
+        let Some((h, trusted)) = self.trust else { return };
+        if height != h || self.chain.height() != 0 || total == 0 || index >= total || total > MAX_SNAPSHOT_PARTS {
+            return;
+        }
+        if self.snapshot_parts.len() != total as usize {
+            self.snapshot_parts = vec![None; total as usize];
+        }
+        self.snapshot_parts[index as usize] = Some(bytes);
+        if self.snapshot_parts.iter().any(Option::is_none) {
+            return;
+        }
+        let whole: Vec<u8> = std::mem::take(&mut self.snapshot_parts).into_iter().flatten().flatten().collect();
+        match self.chain.install_snapshot(&whole, trusted) {
+            Ok(()) => {
+                eprintln!("started from the snapshot of block {h} ({} bytes)", whole.len());
+                self.request_sync(conn, true);
+            }
+            Err(e) => eprintln!("snapshot from peer {conn} refused: {e}"),
+        }
     }
 
     fn on_message(&mut self, conn: ConnId, msg: Message) {
@@ -263,11 +315,20 @@ impl Node {
                 // A batch ends at a checkpoint (or the last block), whose certificate certifies it.
                 let to = self.chain.height().min(from.div_ceil(CHECKPOINT).max(1).saturating_mul(CHECKPOINT));
                 for h in from.max(1)..=to {
-                    let (b, c) = self.chain.block(h).expect("finalized");
-                    let msg = Message::Committed(Box::new(b.clone()), c.cloned());
-                    self.send_to(conn, &msg);
+                    // Below the first kept block (pruned), the peer needs a snapshot instead.
+                    let Some((b, c)) = self.chain.block(h) else { break };
+                    self.send_to(conn, &Message::Committed(Box::new(b), c));
                 }
             }
+            Message::SnapshotRequest { height } => {
+                if let Some(bytes) = self.chain.snapshot_bytes(height) {
+                    let total = bytes.len().div_ceil(SNAPSHOT_PART) as u32;
+                    for (index, part) in bytes.chunks(SNAPSHOT_PART).enumerate() {
+                        self.send_to(conn, &Message::SnapshotPart { height, index: index as u32, total, bytes: part.to_vec() });
+                    }
+                }
+            }
+            Message::SnapshotPart { height, index, total, bytes } => self.on_snapshot_part(conn, height, index, total, bytes),
             Message::Committed(block, cert) => {
                 let h = block.header.height;
                 self.note_peer_height(conn, h);

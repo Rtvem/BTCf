@@ -40,13 +40,31 @@ pub fn bond_covering_one_btc(reserve_free: u64, supply_eff: u64) -> Result<u64> 
 
 /// A joiner. The bond itself sits with the runtime; this is the clock and the score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Candidacy {
     pub since: i64,
     pub hits: u64,
     pub misses: u64,
     pub last_slot: Option<u64>,
     /// Compressed Bitcoin key for the reserve multisig. Absent until they may vote.
+    #[cfg_attr(feature = "serde", serde(with = "key33"))]
     pub signing_key: Option<[u8; 33]>,
+}
+
+/// Serde has no impl for 33-byte arrays: encoded as a byte sequence, checked on the way back.
+#[cfg(feature = "serde")]
+mod key33 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &Option<[u8; 33]>, s: S) -> core::result::Result<S::Ok, S::Error> {
+        key.as_ref().map(|k| k.as_slice()).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> core::result::Result<Option<[u8; 33]>, D::Error> {
+        Option::<Vec<u8>>::deserialize(d)?
+            .map(|v| v.try_into().map_err(|_| serde::de::Error::custom("a compressed key has 33 bytes")))
+            .transpose()
+    }
 }
 
 /// Validator identifiers: any ordered, copyable key (the chain uses the validator's 32-byte account,
@@ -59,6 +77,7 @@ pub type TicketId = u64;
 
 /// Identity of a Bitcoin deposit (SPEC §8): it can be credited at most once (I6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OutPoint {
     pub txid: [u8; 32],
     pub vout: u32,
@@ -66,6 +85,7 @@ pub struct OutPoint {
 
 /// An unbonding ticket: `assets` BTCf released at `unlock_ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ticket {
     pub assets: u64,
     pub unlock_ts: i64,
@@ -120,6 +140,8 @@ fn overflow() -> Error {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "V: serde::Serialize", deserialize = "V: serde::Deserialize<'de> + Ord")))]
 pub struct Bank<V = u64> {
     ledger: Ledger,
     /// Active federation and the points each member earned in the current epoch.

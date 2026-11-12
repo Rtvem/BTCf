@@ -9,6 +9,7 @@ use crate::{
 
 /// Bounded configuration parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Params {
     pub mint_fee_bps: u16,
     pub redeem_fee_bps: u16,
@@ -49,6 +50,7 @@ impl Params {
 
 /// Complete monetary state. Field names follow SPEC §3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ledger {
     pub params: Params,
 

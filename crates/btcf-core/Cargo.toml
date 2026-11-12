@@ -7,7 +7,9 @@ license.workspace = true
 
 # Deliberately dependency-free and no_std: the same code runs in the BTCf chain bank,
 # the simulator and the validator daemon. Solana is the execution model, not the host network.
+# The optional `serde` feature (state snapshots of the node) is the only exception.
 [dependencies]
+serde = { version = "1", default-features = false, features = ["derive"], optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

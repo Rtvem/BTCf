@@ -4,14 +4,19 @@
 //! A certified block makes all its ancestors final through the parent hashes, so a commit
 //! certificate (about 10 KB with ML-DSA) is kept only at checkpoints, where the validator set
 //! changes, and for the last block: an idle chain grows by a header per block instead.
+//!
+//! Like Kaspa's pruning point, the state itself is saved every [`SNAPSHOT_EVERY`] blocks: a node
+//! restarts from its last snapshot and replays only the blocks after it, may drop the older blocks
+//! (`--prune`), and a new node can start from a peer's snapshot anchored on a block hash it trusts.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btcf_runtime::{BlockContext, Genesis, Hash, Pubkey, Receipt, Runtime, Signature, Transaction, TxError};
+use btcf_runtime::{BlockContext, Genesis, Hash, Pubkey, Receipt, Runtime, Signature, Transaction, TxError, Unseal};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::consensus::App;
@@ -31,6 +36,73 @@ const MAX_DROPPED: usize = 10_000;
 const PARALLEL_VERIFY_FROM: usize = 64;
 /// Every this many blocks a certificate is kept; sync batches end there.
 pub const CHECKPOINT: u64 = 32;
+/// Every this many blocks (a multiple of [`CHECKPOINT`]) the state is saved.
+pub const SNAPSHOT_EVERY: u64 = 1_024;
+/// Snapshots kept on disk: the newest, and the one before for a peer anchored on it.
+const SNAPSHOTS_KEPT: usize = 2;
+
+/// The state after block `header` (sealed), with what sealing overwrote: unsealed, it must hash to
+/// `header.state_hash`, which binds the whole state to the block's hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub header: BlockHeader,
+    pub unseal: Unseal,
+    /// [`Runtime::snapshot`] bytes.
+    pub state: Vec<u8>,
+}
+
+impl Snapshot {
+    /// Encoded with a SHA-256 checksum, as stored and sent.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = bincode::serialize(self).expect("in-memory encoding cannot fail");
+        let sum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&sum);
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+        (Sha256::digest(body).as_slice() == sum).then(|| bincode::deserialize(body).ok()).flatten()
+    }
+
+    fn block_hash(&self) -> Hash {
+        Block { header: self.header.clone(), txs: Vec::new() }.hash()
+    }
+
+    /// The state, checked against the block: it hashes, unsealed, to the header's state hash.
+    fn restore(&self, genesis: &Genesis) -> Result<Runtime, &'static str> {
+        let rt = Runtime::from_snapshot(genesis, &self.state).map_err(|_| "unreadable or inconsistent state")?;
+        let hash = self.block_hash();
+        let pre = rt.unsealed(&hash, &self.unseal).ok_or("not the state after this block")?;
+        if rt.slot() != self.header.height || pre.state_hash() != self.header.state_hash {
+            return Err("state hash mismatch");
+        }
+        let mut again = pre;
+        again.seal(&BlockContext { slot: self.header.height, timestamp: self.header.timestamp, producer: self.header.producer }, hash);
+        if again != rt {
+            return Err("not the state after this block");
+        }
+        Ok(rt)
+    }
+}
+
+/// How a node keeps its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Storage {
+    /// Restart from the last snapshot (otherwise replay everything: the full transaction index).
+    pub snapshots: bool,
+    /// Drop the blocks older than the last snapshot.
+    pub prune: bool,
+    /// Blocks between snapshots. All the nodes of a network must agree on it: a fresh node asks
+    /// its peers for the snapshot of a given height.
+    pub every: u64,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self { snapshots: true, prune: false, every: SNAPSHOT_EVERY }
+    }
+}
 
 /// A mempool transaction: when it arrived, and a digest of its bytes (whose signatures were verified).
 struct Pending {
@@ -109,8 +181,20 @@ pub struct Chain {
     genesis: Genesis,
     chain_id: Hash,
     runtime: Runtime,
-    /// Finalized blocks, with their certificate where one is kept (see the module documentation).
+    /// Height of the snapshot the state started from (0: genesis); `blocks` holds the ones after.
+    base: u64,
+    base_hash: Hash,
+    /// Log offsets of the older blocks still on disk, from height `archive_from` up to `base`.
+    archive: Vec<u64>,
+    archive_from: u64,
+    /// Finalized blocks after `base`, with their certificate where one is kept (see the module documentation).
     blocks: Vec<(Block, Option<Certificate>)>,
+    /// Log offset of each of `blocks` (persisted chains).
+    offsets: Vec<u64>,
+    /// While replaying the log: the offset of the record being applied.
+    replaying: Option<u64>,
+    /// What sealing the last block overwrote, for its snapshot.
+    unseal: Unseal,
     /// Certificate of the last block when it is not kept with it.
     tip_cert: Option<Certificate>,
     /// Blocks received while catching up without a certificate, waiting for a certified descendant.
@@ -120,7 +204,7 @@ pub struct Chain {
     mempool: VecDeque<Transaction>,
     pending: HashMap<Signature, Pending>,
     /// Blocks already executed at the next height (proposals), by hash.
-    executed: HashMap<Hash, (Runtime, Vec<Receipt>)>,
+    executed: HashMap<Hash, Executed>,
     /// Valid mempool transactions left out of the last two finalized blocks: they had their chance
     /// and alone do not justify a new block (see [`Chain::has_new_work`]).
     stale: HashSet<Signature>,
@@ -135,18 +219,31 @@ pub struct Chain {
     me: Pubkey,
     clock: Clock,
     log: Option<File>,
+    log_len: u64,
     dir: Option<PathBuf>,
+    storage: Storage,
 }
+
+/// A block executed on top of the chain: the sealed state, the receipts, what sealing overwrote.
+type Executed = (Runtime, Vec<Receipt>, Unseal);
 
 impl Chain {
     /// A chain in memory only.
     pub fn new(genesis: Genesis, me: Pubkey, clock: Clock) -> Result<Self, ChainError> {
         let runtime = Runtime::new(&genesis).map_err(ChainError::Genesis)?;
+        let chain_id = genesis.hash();
         Ok(Self {
-            chain_id: genesis.hash(),
+            chain_id,
             genesis,
             runtime,
+            base: 0,
+            base_hash: chain_id,
+            archive: Vec::new(),
+            archive_from: 1,
             blocks: Vec::new(),
+            offsets: Vec::new(),
+            replaying: None,
+            unseal: Unseal::default(),
             tip_cert: None,
             unproven: Vec::new(),
             txs: HashMap::new(),
@@ -162,14 +259,23 @@ impl Chain {
             me,
             clock,
             log: None,
+            log_len: 0,
             dir: None,
+            storage: Storage::default(),
         })
     }
 
-    /// A chain persisted in `dir` (`genesis.json`, `chain.log`, `tip.cert`): stored blocks are
-    /// verified and replayed; an incomplete last record (crash while writing) is truncated. A v0.2
-    /// `blocks.log` (a certificate per block) is rewritten in the current format, then removed.
+    /// [`Chain::open_with`] the default storage: snapshots, no pruning.
     pub fn open(genesis: Genesis, me: Pubkey, clock: Clock, dir: &Path) -> Result<Self, ChainError> {
+        Self::open_with(genesis, me, clock, dir, Storage::default())
+    }
+
+    /// A chain persisted in `dir` (`genesis.json`, `chain.log`, `tip.cert`, `snapshots/`): it starts
+    /// from the newest valid snapshot (unless `storage.snapshots` is off), then the stored blocks
+    /// after it are verified and replayed; an incomplete last record (crash while writing) is
+    /// truncated. A v0.2 `blocks.log` (a certificate per block) is rewritten in the current
+    /// format, then removed.
+    pub fn open_with(genesis: Genesis, me: Pubkey, clock: Clock, dir: &Path, storage: Storage) -> Result<Self, ChainError> {
         std::fs::create_dir_all(dir)?;
         let gpath = dir.join("genesis.json");
         if gpath.exists() {
@@ -181,21 +287,25 @@ impl Chain {
             std::fs::write(&gpath, serde_json::to_vec_pretty(&genesis).map_err(io::Error::other)?)?;
         }
         let mut chain = Self::new(genesis, me, clock)?;
+        chain.storage = storage;
+        chain.dir = Some(dir.to_path_buf());
         let path = Self::log_path(dir);
         let old = dir.join("blocks.log");
         if old.exists() {
             // An interrupted migration left a partial new log: start it over.
             chain.log = Some(File::create(&path)?);
-            chain.dir = Some(dir.to_path_buf());
             chain.replay(&old, false)?;
             std::fs::remove_file(&old)?;
             return Ok(chain);
+        }
+        if storage.snapshots {
+            chain.load_snapshot(dir);
         }
         let good = if path.exists() { chain.replay(&path, true)? } else { 0 };
         let log = OpenOptions::new().create(true).append(true).open(&path)?;
         log.set_len(good)?;
         chain.log = Some(log);
-        chain.dir = Some(dir.to_path_buf());
+        chain.log_len = good;
         // The last block's certificate, unless the log keeps it (best effort: written after it).
         if chain.blocks.last().is_some_and(|(_, c)| c.is_none()) {
             let tip = std::fs::read(Self::tip_cert_path(dir)).ok().and_then(|b| bincode::deserialize::<Certificate>(&b).ok());
@@ -205,7 +315,45 @@ impl Chain {
         Ok(chain)
     }
 
+    /// Starts from the newest snapshot in `dir` that verifies; leaves the chain at genesis if none does.
+    fn load_snapshot(&mut self, dir: &Path) {
+        for (height, path) in Self::snapshot_files(dir).into_iter().rev() {
+            let snap = std::fs::read(&path).ok().and_then(|b| Snapshot::decode(&b));
+            match snap.ok_or("unreadable file").and_then(|s| s.restore(&self.genesis).map(|rt| (s, rt))) {
+                Ok((snap, rt)) => {
+                    self.start_from(&snap, rt);
+                    return;
+                }
+                Err(why) => eprintln!("snapshot {height} ignored: {why}"),
+            }
+        }
+    }
+
+    fn start_from(&mut self, snap: &Snapshot, rt: Runtime) {
+        self.base = snap.header.height;
+        self.base_hash = snap.block_hash();
+        self.archive_from = self.base + 1;
+        self.unseal = snap.unseal.clone();
+        self.runtime = rt;
+    }
+
+    /// The snapshots in `dir`, by height.
+    fn snapshot_files(dir: &Path) -> Vec<(u64, PathBuf)> {
+        let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(dir.join("snapshots"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                Some((name.strip_suffix(".snap")?.parse().ok()?, e.path()))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
     /// Replays a block log, `current` format or v0.2; returns the length of its complete records.
+    /// Blocks up to the snapshot's height are not executed, only located.
     fn replay(&mut self, path: &Path, current: bool) -> Result<u64, ChainError> {
         // Record by record: the log does not have to fit in memory.
         let mut file = io::BufReader::new(File::open(path)?);
@@ -217,12 +365,29 @@ impl Chain {
                 break;
             }
             let len = u32::from_le_bytes(len) as usize;
-            if len > MAX_RECORD {
+            if len > MAX_RECORD || len < 8 {
                 break;
             }
             record.resize(len, 0);
             if file.read_exact(&mut record).is_err() {
                 break;
+            }
+            // A record starts with its block's height (the first field of the header).
+            let height = u64::from_le_bytes(record[..8].try_into().expect("8 bytes"));
+            if height <= self.base {
+                if self.archive.is_empty() {
+                    self.archive_from = height;
+                }
+                if height == self.archive_from + self.archive.len() as u64 {
+                    self.archive.push(at);
+                }
+                at += 4 + len as u64;
+                continue;
+            }
+            if self.archive_from + self.archive.len() as u64 != self.base + 1 {
+                // Blocks missing below the snapshot: none is served from the log.
+                self.archive.clear();
+                self.archive_from = self.base + 1;
             }
             let decoded = if current {
                 bincode::deserialize::<(Block, Option<Certificate>)>(&record)
@@ -230,20 +395,25 @@ impl Chain {
                 bincode::deserialize::<(Block, Certificate)>(&record).map(|(b, c)| (b, Some(c)))
             };
             let (block, cert) = decoded.map_err(|_| ChainError::InvalidBlock(self.height() + 1, "undecodable record"))?;
-            match cert {
-                Some(cert) => self.apply_finalized(block, cert)?,
+            self.replaying = Some(at);
+            let applied = match cert {
+                Some(cert) => self.apply_finalized(block, cert),
                 // Written by this node once a certificate of it or of a descendant was checked.
                 None => {
                     let h = block.header.height;
-                    let (rt, receipts) = self.execute(&block).map_err(|why| ChainError::InvalidBlock(h, why))?;
-                    self.commit(block, None, rt, receipts)?;
+                    self.execute(&block).map_err(|why| ChainError::InvalidBlock(h, why)).and_then(|(rt, receipts, unseal)| self.commit(block, None, rt, receipts, unseal))
                 }
-            }
+            };
+            self.replaying = None;
+            applied?;
             at += 4 + len as u64;
+        }
+        if self.archive_from + self.archive.len() as u64 != self.base + 1 {
+            self.archive.clear();
+            self.archive_from = self.base + 1;
         }
         Ok(at)
     }
-
     pub fn log_path(dir: &Path) -> PathBuf {
         dir.join("chain.log")
     }
@@ -269,27 +439,62 @@ impl Chain {
 
     /// Height of the last finalized block (0 = genesis only).
     pub fn height(&self) -> u64 {
-        self.blocks.len() as u64
+        self.base + self.blocks.len() as u64
     }
 
     pub fn tip_hash(&self) -> Hash {
-        self.blocks.last().map_or(self.chain_id, |(b, _)| b.hash())
+        self.blocks.last().map_or(self.base_hash, |(b, _)| b.hash())
+    }
+
+    /// Height of the snapshot the state was last rebased on (0: none). The blocks up to it are read
+    /// from disk, if still there, and their transactions were not indexed by this run.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Lowest height whose block this node can serve.
+    pub fn first_block(&self) -> u64 {
+        if self.archive.is_empty() { self.base + 1 } else { self.archive_from }
     }
 
     /// A finalized block, with its certificate if one is kept (always for the last block, except
-    /// after a restart that lost it).
-    pub fn block(&self, height: u64) -> Option<(&Block, Option<&Certificate>)> {
-        let (block, cert) = self.blocks.get(height.checked_sub(1)? as usize)?;
-        let tip = if height == self.height() { self.tip_cert.as_ref() } else { None };
-        Some((block, cert.as_ref().or(tip)))
+    /// after a restart that lost it). Older blocks are read back from the log; pruned ones are gone.
+    pub fn block(&self, height: u64) -> Option<(Block, Option<Certificate>)> {
+        let tip = if height == self.height() { self.tip_cert.clone() } else { None };
+        if height > self.base {
+            let (block, cert) = self.blocks.get((height - self.base - 1) as usize)?;
+            return Some((block.clone(), cert.clone().or(tip)));
+        }
+        let at = *self.archive.get(height.checked_sub(self.archive_from)? as usize)?;
+        let (block, cert) = self.read_record(at).ok()?;
+        (block.header.height == height).then_some((block, cert.or(tip)))
+    }
+
+    fn read_record(&self, at: u64) -> io::Result<(Block, Option<Certificate>)> {
+        let dir = self.dir.as_ref().ok_or_else(|| io::Error::other("no log"))?;
+        let mut file = File::open(Self::log_path(dir))?;
+        file.seek(SeekFrom::Start(at))?;
+        let mut len = [0u8; 4];
+        file.read_exact(&mut len)?;
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_RECORD {
+            return Err(io::Error::other("record too large"));
+        }
+        let mut record = vec![0u8; len];
+        file.read_exact(&mut record)?;
+        bincode::deserialize(&record).map_err(io::Error::other)
     }
 
     pub fn tx(&self, sig: &Signature) -> Option<&TxRecord> {
         self.txs.get(sig)
     }
 
-    pub fn transaction(&self, record: &TxRecord) -> &Transaction {
-        &self.blocks[record.slot as usize - 1].0.txs[record.index as usize]
+    pub fn transaction(&self, record: &TxRecord) -> Option<Transaction> {
+        if record.slot > self.base {
+            let (block, _) = self.blocks.get((record.slot - self.base - 1) as usize)?;
+            return block.txs.get(record.index as usize).cloned();
+        }
+        self.block(record.slot)?.0.txs.into_iter().nth(record.index as usize)
     }
 
     /// Signatures of the finalized transactions that reference `key`, oldest first.
@@ -418,7 +623,7 @@ impl Chain {
         })
     }
 
-    fn execute(&self, block: &Block) -> Result<(Runtime, Vec<Receipt>), &'static str> {
+    fn execute(&self, block: &Block) -> Result<Executed, &'static str> {
         let h = &block.header;
         if h.height != self.height() + 1 {
             return Err("wrong height");
@@ -451,8 +656,8 @@ impl Chain {
         if rt.state_hash() != h.state_hash {
             return Err("state hash mismatch");
         }
-        rt.seal(&ctx, block.hash());
-        Ok((rt, receipts))
+        let unseal = rt.seal(&ctx, block.hash());
+        Ok((rt, receipts, unseal))
     }
 
     /// Applies a finalized block: checks its certificate against the current validator set,
@@ -463,24 +668,27 @@ impl Chain {
         if block.header.height != height || cert.height != height || cert.block != id || !self.signed(&cert) {
             return Err(ChainError::InvalidBlock(height, "invalid commit certificate"));
         }
-        let (rt, receipts) = match self.executed.remove(&id) {
+        let (rt, receipts, unseal) = match self.executed.remove(&id) {
             Some(x) => x,
             None => self.execute(&block).map_err(|why| ChainError::InvalidBlock(height, why))?,
         };
         self.unproven.clear();
-        self.commit(block, Some(cert), rt, receipts)
+        self.commit(block, Some(cert), rt, receipts, unseal)
     }
 
     /// Appends an executed block whose finality was checked (its certificate, or a descendant's).
-    fn commit(&mut self, block: Block, cert: Option<Certificate>, rt: Runtime, receipts: Vec<Receipt>) -> Result<(), ChainError> {
+    fn commit(&mut self, block: Block, cert: Option<Certificate>, rt: Runtime, receipts: Vec<Receipt>, unseal: Unseal) -> Result<(), ChainError> {
         let height = block.header.height;
         let keep = height % CHECKPOINT == 0 || self.changes_signers(&rt);
         let (kept, tip) = if keep { (cert, None) } else { (None, cert) };
+        // Migrating a v0.2 log writes the new one while reading the old: the offset is the new one's.
+        let offset = if self.log.is_some() { self.log_len } else { self.replaying.unwrap_or(0) };
         if let Some(log) = &mut self.log {
             let bytes = bincode::serialize(&(&block, &kept)).map_err(io::Error::other)?;
             log.write_all(&(bytes.len() as u32).to_le_bytes())?;
             log.write_all(&bytes)?;
             log.sync_data()?;
+            self.log_len += 4 + bytes.len() as u64;
         }
         if let (Some(dir), Some(cert)) = (&self.dir, &tip) {
             // Best effort: without it, a restart serves this block uncertified until the next one.
@@ -511,8 +719,68 @@ impl Chain {
             self.txs.insert(sig, record);
         }
         self.blocks.push((block, kept));
+        self.offsets.push(offset);
+        self.unseal = unseal;
         self.last_full = self.blocks.last().is_some_and(|(b, _)| b.txs.len() >= MAX_BLOCK_TXS);
         self.prune_mempool(&included);
+        if self.storage.every > 0 && height % self.storage.every == 0 && self.dir.is_some() {
+            self.snapshot_tip()?;
+        }
+        Ok(())
+    }
+
+    /// Saves the state after the last block (a multiple of `Storage::every`), then moves the blocks
+    /// up to it out of memory: they stay readable in the log, unless `prune` drops them.
+    fn snapshot_tip(&mut self) -> Result<(), ChainError> {
+        let Some(dir) = self.dir.clone() else { return Ok(()) };
+        let height = self.height();
+        let files = Self::snapshot_files(&dir);
+        // Replaying an old log passes heights already saved: no need to write them again.
+        if files.last().is_none_or(|(h, _)| *h < height) {
+            let Some((block, _)) = self.blocks.last() else { return Ok(()) };
+            let snap = Snapshot { header: block.header.clone(), unseal: self.unseal.clone(), state: self.runtime.snapshot() };
+            let sdir = dir.join("snapshots");
+            std::fs::create_dir_all(&sdir)?;
+            let tmp = sdir.join("next.tmp");
+            let mut f = File::create(&tmp)?;
+            f.write_all(&snap.encode())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, sdir.join(format!("{height:012}.snap")))?;
+            for (_, old) in Self::snapshot_files(&dir).iter().rev().skip(SNAPSHOTS_KEPT) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        if !self.blocks.is_empty() && self.log.is_some() || self.replaying.is_some() {
+            // Rebase: blocks up to here are read back from the log when asked for.
+            if self.archive_from + self.archive.len() as u64 != self.base + 1 {
+                self.archive.clear();
+                self.archive_from = self.base + 1;
+            }
+            self.archive.append(&mut self.offsets);
+            self.base_hash = self.tip_hash();
+            self.base = height;
+            self.blocks.clear();
+        }
+        if self.storage.prune && self.replaying.is_none() {
+            if let Some(log) = &mut self.log {
+                // The snapshot is on disk: everything before it goes.
+                log.set_len(0)?;
+                log.sync_all()?;
+                self.log_len = 0;
+                self.archive.clear();
+                self.archive_from = height + 1;
+                for (_, old) in Self::snapshot_files(&dir).iter().rev().skip(1) {
+                    let _ = std::fs::remove_file(old);
+                }
+                self.txs.retain(|_, r| r.slot > height);
+                let txs = &self.txs;
+                self.by_address.retain(|_, sigs| {
+                    sigs.retain(|s| txs.contains_key(s));
+                    !sigs.is_empty()
+                });
+            }
+        }
         Ok(())
     }
 
@@ -558,6 +826,38 @@ impl Chain {
         self.mempool = left;
     }
 
+    /// The encoded snapshot of `height` this node keeps, if any, to send to a peer.
+    pub fn snapshot_bytes(&self, height: u64) -> Option<Vec<u8>> {
+        let dir = self.dir.as_ref()?;
+        std::fs::read(dir.join("snapshots").join(format!("{height:012}.snap"))).ok()
+    }
+
+    /// Starts a fresh chain from a peer's snapshot of the block whose hash is `trusted` (obtained
+    /// out of band, as for any checkpoint sync): the state must hash, unsealed, to that block's
+    /// state hash. The blocks after it then sync as usual, certified by the validators it holds.
+    pub fn install_snapshot(&mut self, bytes: &[u8], trusted: Hash) -> Result<(), ChainError> {
+        let snap = Snapshot::decode(bytes).ok_or(ChainError::InvalidBlock(0, "unreadable snapshot"))?;
+        let h = snap.header.height;
+        if self.height() != 0 {
+            return Err(ChainError::InvalidBlock(h, "the chain already has blocks"));
+        }
+        if snap.block_hash() != trusted {
+            return Err(ChainError::InvalidBlock(h, "not the trusted block"));
+        }
+        let rt = snap.restore(&self.genesis).map_err(|why| ChainError::InvalidBlock(h, why))?;
+        if let Some(dir) = &self.dir {
+            let sdir = dir.join("snapshots");
+            std::fs::create_dir_all(&sdir)?;
+            let tmp = sdir.join("next.tmp");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, sdir.join(format!("{h:012}.snap")))?;
+        }
+        self.start_from(&snap, rt);
+        self.unproven.clear();
+        self.executed.clear();
+        Ok(())
+    }
+
     /// A finalized block received from a peer while catching up, with its certificate if the peer
     /// keeps one. A block without one waits for a certified descendant (at the latest the next
     /// checkpoint), which certifies it through the parent hashes; they are then executed in order,
@@ -592,14 +892,14 @@ impl Chain {
         }
         for b in waiting {
             let bh = b.header.height;
-            let (rt, receipts) = self.execute(&b).map_err(|why| ChainError::InvalidBlock(bh, why))?;
+            let (rt, receipts, unseal) = self.execute(&b).map_err(|why| ChainError::InvalidBlock(bh, why))?;
             if self.changes_signers(&rt) {
                 return Err(ChainError::InvalidBlock(bh, "validator set changes without a certificate"));
             }
-            self.commit(b, None, rt, receipts)?;
+            self.commit(b, None, rt, receipts, unseal)?;
         }
-        let (rt, receipts) = self.execute(&block).map_err(|why| ChainError::InvalidBlock(h, why))?;
-        self.commit(block, Some(cert), rt, receipts)?;
+        let (rt, receipts, unseal) = self.execute(&block).map_err(|why| ChainError::InvalidBlock(h, why))?;
+        self.commit(block, Some(cert), rt, receipts, unseal)?;
         Ok(true)
     }
 }
@@ -631,8 +931,8 @@ impl App for Chain {
             state_hash: rt.state_hash(),
         };
         let block = Block { header, txs };
-        rt.seal(&ctx, block.hash());
-        self.executed.insert(block.hash(), (rt, receipts));
+        let unseal = rt.seal(&ctx, block.hash());
+        self.executed.insert(block.hash(), (rt, receipts, unseal));
         block
     }
 

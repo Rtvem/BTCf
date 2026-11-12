@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use btcf_node::chain::{Chain, CHECKPOINT};
+use btcf_node::chain::{Chain, Snapshot, Storage, CHECKPOINT, SNAPSHOT_EVERY};
 use btcf_node::consensus::App;
 use btcf_node::types::{Block, BlockHeader, Certificate, Identity, Precommit, Vote, VoteKind};
 use btcf_runtime::instruction as ix;
@@ -124,10 +124,7 @@ fn only_checkpoints_and_the_tip_keep_a_certificate_yet_a_node_restarts_and_a_pee
     assert!(a.block(69).unwrap().1.is_none());
 
     // A peer catching up as the node serves it: it advances at each certified block.
-    let served = |h: u64| {
-        let (b, c) = a.block(h).unwrap();
-        (b.clone(), c.cloned())
-    };
+    let served = |h: u64| a.block(h).unwrap();
     let mut b = Chain::new(g.clone(), keys[1].pubkey(), Box::new(|| T)).unwrap();
     for h in 1..=70 {
         let (block, cert) = served(h);
@@ -195,5 +192,77 @@ fn a_v0_2_log_with_a_certificate_per_block_is_migrated() {
     std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(&[200, 0, 0, 0, 1, 2, 3]).unwrap();
     let chain = Chain::open(g, keys[0].pubkey(), Box::new(|| T), &dir).unwrap();
     assert_eq!((chain.height(), std::fs::metadata(&log).unwrap().len()), (40, len));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_node_restarts_from_its_snapshot_a_fresh_one_starts_from_a_trusted_snapshot_and_old_blocks_can_go() {
+    let keys: Vec<Keypair> = (0..4).map(|i| Keypair::new_from_array([60 + i as u8; 32])).collect();
+    let g = genesis(&keys);
+    let dir = temp_dir("snapshots");
+    let open = |storage: Storage| Chain::open_with(g.clone(), keys[0].pubkey(), Box::new(|| T), &dir, storage).unwrap();
+    let mut a = open(Storage::default());
+    let quorum: Vec<&Keypair> = keys.iter().take(3).collect();
+    let by: Vec<Pubkey> = quorum.iter().map(|k| k.pubkey()).collect();
+    let alice = Keypair::new_from_array([7; 32]).pubkey();
+    let tx = Transaction::new_signed_with_payer(&[ix::deposit(&alice, [1; 32], 0, 50_000, &by)], Some(&by[0]), &quorum, a.runtime().latest_blockhash());
+    let sig = a.submit(tx.clone(), true).unwrap();
+    let n = SNAPSHOT_EVERY + 6;
+    let blocks = finalize(&mut a, &keys, n);
+    assert_eq!(a.runtime().account(&alice).btcf, 50_000);
+    // The blocks up to the snapshot left memory but are still served, from the log.
+    assert_eq!((a.height(), a.base()), (n, SNAPSHOT_EVERY));
+    assert_eq!(a.block(1).unwrap().0, blocks[0].0);
+    assert_eq!(a.transaction(a.tx(&sig).unwrap()), Some(tx.clone()));
+    let (tip, state) = (a.tip_hash(), a.runtime().state_hash());
+    drop(a);
+
+    // Restart: the state comes from the snapshot, only the six blocks after it are replayed.
+    let a = open(Storage::default());
+    assert_eq!((a.height(), a.base(), a.tip_hash(), a.runtime().state_hash()), (n, SNAPSHOT_EVERY, tip, state));
+    assert_eq!(a.block(3).unwrap().0, blocks[2].0);
+    assert!(a.tx(&sig).is_none(), "transactions before the snapshot are not indexed by this run");
+    drop(a);
+    // Archive mode replays everything and indexes every transaction.
+    let full = open(Storage { snapshots: false, ..Storage::default() });
+    assert_eq!((full.height(), full.runtime().state_hash()), (n, state));
+    assert!(full.tx(&sig).is_some());
+
+    // A fresh node starts from the snapshot of a block it trusts, then syncs the rest as usual.
+    let bytes = full.snapshot_bytes(SNAPSHOT_EVERY).unwrap();
+    let trusted = blocks[SNAPSHOT_EVERY as usize - 1].0.hash();
+    let fresh = || Chain::new(g.clone(), keys[1].pubkey(), Box::new(|| T)).unwrap();
+    let mut b = fresh();
+    assert!(b.install_snapshot(&bytes, blocks[0].0.hash()).is_err(), "not the trusted block");
+    let mut corrupt = bytes.clone();
+    corrupt[200] ^= 1;
+    assert!(b.install_snapshot(&corrupt, trusted).is_err(), "checksum");
+    // A well-formed snapshot whose state is not the one the block commits to.
+    let mut forged = Snapshot::decode(&bytes).unwrap();
+    forged.header = blocks[SNAPSHOT_EVERY as usize - 2].0.header.clone();
+    let forged_hash = blocks[SNAPSHOT_EVERY as usize - 2].0.hash();
+    assert!(b.install_snapshot(&forged.encode(), forged_hash).is_err(), "state hash mismatch");
+    assert_eq!(b.height(), 0);
+    b.install_snapshot(&bytes, trusted).unwrap();
+    assert_eq!(b.height(), SNAPSHOT_EVERY);
+    for (block, cert) in &blocks[SNAPSHOT_EVERY as usize..] {
+        assert!(b.apply_synced(block.clone(), Some(cert.clone())).unwrap());
+    }
+    assert_eq!((b.height(), b.runtime().state_hash()), (n, state));
+    drop(full);
+
+    // Pruning: at the next snapshot everything before it goes; the node still restarts.
+    let mut p = open(Storage { prune: true, ..Storage::default() });
+    finalize(&mut p, &keys, 2 * SNAPSHOT_EVERY - n);
+    assert_eq!((p.height(), p.first_block()), (2 * SNAPSHOT_EVERY, 2 * SNAPSHOT_EVERY + 1));
+    assert!(p.block(10).is_none());
+    finalize(&mut p, &keys, 3);
+    let (tip, state) = (p.tip_hash(), p.runtime().state_hash());
+    let log = std::fs::metadata(Chain::log_path(&dir)).unwrap().len();
+    assert!(log < 3 * 400, "only the blocks after the snapshot: {log} bytes");
+    drop(p);
+    let p = open(Storage { prune: true, ..Storage::default() });
+    assert_eq!((p.height(), p.tip_hash(), p.runtime().state_hash()), (2 * SNAPSHOT_EVERY + 3, tip, state));
+    assert_eq!(p.block(2 * SNAPSHOT_EVERY + 2).unwrap().0.header.height, 2 * SNAPSHOT_EVERY + 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

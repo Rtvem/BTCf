@@ -97,6 +97,20 @@ Limites, à ne pas confondre avec une protection :
   compte (ed25519 seul ne suffit plus, par construction).
 - L’implémentation `fips204` n’a pas été auditée dans le cadre de ce projet.
 
+## Instantanés d’état
+
+- Un instantané local n’est pas cru sur parole : il doit redonner le `stateHash` de l’en-tête du bloc, lui-même
+  enchaîné aux blocs certifiés. Un fichier altéré est refusé, et le nœud retombe sur l’instantané précédent ou sur
+  le rejeu depuis la genèse.
+- `--trust-block H:HASH` est une **confiance faible** (weak subjectivity) : le nœud neuf ne rejoue pas les blocs
+  1 à `H`, il croit que `HASH` est sur la chaîne finalisée. Les en-têtes BFT seuls ne prouvent pas les changements
+  d’ensemble de validateurs, donc une ancre fausse donne au nœud une fausse chaîne. Ce hash doit venir d’une source
+  de confiance (son propre nœud, plusieurs opérateurs). Les pairs, eux, ne peuvent pas tromper le nœud : un
+  instantané dont l’état ne correspond pas à `HASH` est refusé.
+- Un nœud `--prune` ne peut plus servir les anciens blocs ni prouver l’historique des transactions plus anciennes. Au
+  moins quelques nœuds `--archive` doivent garder toute l’histoire pour les audits.
+- Un instantané contient tout l’état, y compris les clés publiques ; il ne contient aucune clé privée.
+
 ## Réseaux
 
 Regtest ou Signet pour Bitcoin. Chaîne BTCf locale. Jamais de mainnet, jamais de clé réelle.

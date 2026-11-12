@@ -36,6 +36,68 @@ pub const MAX_TX_SIZE: usize = 12 * 1024;
 pub const MAX_RECENT_BLOCKHASHES: usize = 150;
 /// Longest Bitcoin output script a redemption may designate.
 pub const MAX_SCRIPT_LEN: usize = 80;
+/// Encoding of [`Runtime::snapshot`].
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+/// What [`Runtime::seal`] overwrote: with it, a sealed state gives back the state that its block
+/// header committed to ([`Runtime::unsealed`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unseal {
+    slot: u64,
+    timestamp: i64,
+    /// The oldest recent blockhashes, dropped to make room for the sealed block's.
+    dropped: Vec<(Hash, Vec<Signature>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotError {
+    Undecodable,
+    Version(u32),
+    /// Another genesis, fee or monetary parameters.
+    OtherChain,
+    /// Fields that contradict each other or the invariants.
+    Inconsistent,
+}
+
+/// Serde has no impl for 33-byte arrays (compressed Bitcoin keys): byte sequences, checked back.
+mod key33 {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn key<E: Error>(v: Vec<u8>) -> Result<[u8; 33], E> {
+        v.try_into().map_err(|_| E::custom("a compressed key has 33 bytes"))
+    }
+
+    pub mod list {
+        pub fn serialize<S: super::Serializer>(keys: &[[u8; 33]], s: S) -> Result<S::Ok, S::Error> {
+            super::Serialize::serialize(&keys.iter().map(|k| k.as_slice()).collect::<Vec<_>>(), s)
+        }
+
+        pub fn deserialize<'de, D: super::Deserializer<'de>>(d: D) -> Result<Vec<[u8; 33]>, D::Error> {
+            <Vec<Vec<u8>> as super::Deserialize>::deserialize(d)?.into_iter().map(super::key).collect()
+        }
+    }
+
+    pub mod map {
+        use std::collections::BTreeMap;
+
+        use solana_pubkey::Pubkey;
+
+        pub fn serialize<S: super::Serializer>(keys: &BTreeMap<Pubkey, [u8; 33]>, s: S) -> Result<S::Ok, S::Error> {
+            super::Serialize::serialize(&keys.iter().map(|(p, k)| (p, k.as_slice())).collect::<Vec<_>>(), s)
+        }
+
+        pub fn deserialize<'de, D: super::Deserializer<'de>>(d: D) -> Result<BTreeMap<Pubkey, [u8; 33]>, D::Error> {
+            let pairs = <Vec<(Pubkey, Vec<u8>)> as super::Deserialize>::deserialize(d)?;
+            let n = pairs.len();
+            let map: BTreeMap<_, _> = pairs.into_iter().map(|(p, k)| Ok((p, super::key(k)?))).collect::<Result<_, D::Error>>()?;
+            if map.len() != n {
+                return Err(super::Error::custom("a validator listed twice"));
+            }
+            Ok(map)
+        }
+    }
+}
 
 /// Native balances of an account. Accounts exist implicitly; an all-zero account is not stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +128,10 @@ pub enum Attestation {
 
 /// A Bitcoin multisig of the reserve: compressed keys in ascending order and the signatures
 /// needed to spend, `floor(2n/3) + 1` like the chain's own quorum.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Custody {
     pub threshold: u8,
+    #[serde(with = "key33::list")]
     pub keys: Vec<[u8; 33]>,
 }
 
@@ -254,7 +317,8 @@ pub struct Receipt {
     pub logs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serializable for state snapshots ([Runtime::snapshot]); what is derived from other fields is rebuilt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Runtime {
     genesis_hash: Hash,
     fee_per_signature: u64,
@@ -271,6 +335,7 @@ pub struct Runtime {
     /// Registered ML-DSA-65 public keys: such an account only signs with ed25519 *and* ML-DSA.
     pq_keys: Arc<BTreeMap<Pubkey, Arc<[u8]>>>,
     /// Bitcoin key of every validator seated with one (genesis or `DeclareSigner`).
+    #[serde(with = "key33::map")]
     btc_keys: BTreeMap<Pubkey, [u8; 33]>,
     /// The multisig that holds the reserve now. When the active validators change it differs
     /// from [`Runtime::target_custody`] until the bridges have moved the reserve (`AttestRotation`).
@@ -280,11 +345,13 @@ pub struct Runtime {
     /// Recent block hashes, oldest first, with the signatures processed under each.
     recent: VecDeque<(Hash, Vec<Signature>)>,
     /// Every signature in `recent`, for the replay check.
+    #[serde(skip)]
     recent_sigs: HashSet<Signature>,
     slot: u64,
     timestamp: i64,
     /// While a transaction executes: the previous value of every account it wrote, oldest first,
     /// so that a failure rolls the accounts back without a copy of the state.
+    #[serde(skip)]
     journal: Option<Vec<(Pubkey, Option<Account>)>>,
 }
 
@@ -624,8 +691,8 @@ impl Runtime {
             return Err(TxError::InsufficientFundsForFee);
         }
 
-        // Executed in place: a failure restores the snapshot and undoes the journal.
-        let before = self.snapshot();
+        // Executed in place: a failure restores the light copy and undoes the journal.
+        let before = self.light_copy();
         self.journal = Some(Vec::new());
         if fee > 0 {
             let payer = keys.keys[0];
@@ -637,7 +704,7 @@ impl Runtime {
                 return Err(e);
             }
         }
-        let after_fee = self.snapshot();
+        let after_fee = self.light_copy();
         let mark = self.journal.as_ref().map_or(0, Vec::len);
 
         let mut logs = Vec::new();
@@ -670,7 +737,7 @@ impl Runtime {
 
     /// A copy of the state without its large parts (accounts, recent signatures, journal), which
     /// [`Runtime::rollback`] keeps from the live state.
-    fn snapshot(&mut self) -> Self {
+    fn light_copy(&mut self) -> Self {
         let accounts = std::mem::take(&mut self.accounts);
         let recent = std::mem::take(&mut self.recent);
         let recent_sigs = std::mem::take(&mut self.recent_sigs);
@@ -741,17 +808,68 @@ impl Runtime {
     }
 
     /// Closes block `ctx` whose hash is `block_hash`: it becomes the latest recent blockhash.
-    pub fn seal(&mut self, ctx: &BlockContext, block_hash: Hash) {
+    /// Returns what sealing overwrote ([`Runtime::unsealed`]).
+    pub fn seal(&mut self, ctx: &BlockContext, block_hash: Hash) -> Unseal {
+        let mut unseal = Unseal { slot: self.slot, timestamp: self.timestamp, dropped: Vec::new() };
         self.slot = ctx.slot;
         self.timestamp = self.timestamp.max(ctx.timestamp);
         self.recent.push_back((block_hash, Vec::new()));
         while self.recent.len() > MAX_RECENT_BLOCKHASHES {
-            if let Some((_, sigs)) = self.recent.pop_front() {
+            if let Some((hash, sigs)) = self.recent.pop_front() {
                 for s in &sigs {
                     self.recent_sigs.remove(s);
                 }
+                unseal.dropped.push((hash, sigs));
             }
         }
+        unseal
+    }
+
+    /// The state as it was before sealing block `block_hash` returned `unseal`: the state that block's
+    /// header commits to (`state_hash`). `None` if this state was not sealed that way.
+    pub fn unsealed(&self, block_hash: &Hash, unseal: &Unseal) -> Option<Runtime> {
+        let mut rt = self.clone();
+        let (last, sigs) = rt.recent.pop_back()?;
+        if last != *block_hash || !sigs.is_empty() || unseal.timestamp > rt.timestamp {
+            return None;
+        }
+        for (hash, sigs) in unseal.dropped.iter().rev() {
+            rt.recent_sigs.extend(sigs.iter().copied());
+            rt.recent.push_front((*hash, sigs.clone()));
+        }
+        rt.slot = unseal.slot;
+        rt.timestamp = unseal.timestamp;
+        Some(rt)
+    }
+
+    /// The complete state, for a snapshot (format [`SNAPSHOT_VERSION`]).
+    pub fn snapshot(&self) -> Vec<u8> {
+        bincode::serialize(&(SNAPSHOT_VERSION, self)).expect("in-memory encoding cannot fail")
+    }
+
+    /// A state read back from [`Runtime::snapshot`] bytes of a chain started from `genesis`. Checks
+    /// its consistency, not its truth: the caller compares a state hash with a certified block.
+    pub fn from_snapshot(genesis: &Genesis, bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let (version, mut rt): (u32, Runtime) = bincode::deserialize(bytes).map_err(|_| SnapshotError::Undecodable)?;
+        if version != SNAPSHOT_VERSION {
+            return Err(SnapshotError::Version(version));
+        }
+        let params: Params = genesis.params.into();
+        if rt.genesis_hash != genesis.hash() || rt.fee_per_signature != genesis.fee_per_signature || rt.bank.ledger().params != params {
+            return Err(SnapshotError::OtherChain);
+        }
+        if rt.recent.is_empty() || rt.recent.len() > MAX_RECENT_BLOCKHASHES {
+            return Err(SnapshotError::Inconsistent);
+        }
+        let sigs: usize = rt.recent.iter().map(|(_, s)| s.len()).sum();
+        rt.recent_sigs = rt.recent.iter().flat_map(|(_, s)| s.iter().copied()).collect();
+        let keys_ok = rt.pq_keys.values().all(|k| pq::is_valid_public_key(k))
+            && rt.btc_keys.values().chain(rt.custody.keys.iter()).all(|k| matches!(k[0], 2 | 3));
+        if rt.recent_sigs.len() != sigs || !keys_ok || rt.accounts.values().any(|a| *a == Account::default()) {
+            return Err(SnapshotError::Inconsistent);
+        }
+        rt.check_invariants().map_err(|_| SnapshotError::Inconsistent)?;
+        Ok(rt)
     }
 
     /// The only way accounts change: the journal keeps the previous value for a rollback.
@@ -1073,7 +1191,7 @@ impl Runtime {
     /// Commitment to the complete state, compared by validators after every block.
     pub fn state_hash(&self) -> Hash {
         let mut h = Sha256::new();
-        h.update(b"btcf-state-v1");
+        h.update(b"btcf-state-v2");
         h.update(self.genesis_hash.as_ref());
         h.update(self.slot.to_le_bytes());
         h.update(self.timestamp.to_le_bytes());
@@ -1103,6 +1221,11 @@ impl Runtime {
             v.extend_from_slice(&c.since.to_le_bytes());
             v.extend_from_slice(&c.hits.to_le_bytes());
             v.extend_from_slice(&c.misses.to_le_bytes());
+            // v2: the last scored slot is state too (a snapshot must not be able to reset it).
+            match c.last_slot {
+                Some(s) => v.extend([&[1u8][..], &s.to_le_bytes()].concat()),
+                None => v.push(0),
+            }
             v.extend_from_slice(c.signing_key.as_ref().map(|b| b.as_slice()).unwrap_or(&[]));
             v
         }));

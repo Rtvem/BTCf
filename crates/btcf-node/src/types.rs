@@ -268,4 +268,8 @@ pub enum Message {
     Committed(Box<Block>, Option<Certificate>),
     /// Handshake: the sender's identity, chain and committed height.
     Hello { node: Pubkey, chain: Hash, height: u64 },
+    /// Asks for the state snapshot after block `height` (a node starting from a trusted block).
+    SnapshotRequest { height: u64 },
+    /// Part `index` of `total` of an encoded [`crate::chain::Snapshot`].
+    SnapshotPart { height: u64, index: u32, total: u32, bytes: Vec<u8> },
 }

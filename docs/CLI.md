@@ -60,6 +60,38 @@ btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json \
 | `--rpc ADDR` | désactivé | adresse d'écoute JSON-RPC |
 | `--web DIR` | désactivé | fichiers statiques servis par le nœud |
 | `--block-ms N` | 400 | cadence de production des blocs |
+| `--idle-block-ms N` | 60000 | au plus un bloc vide par intervalle quand la chaîne est inactive (0 : un bloc tous les `--block-ms`) |
+| `--prune` | désactivé | efface du journal les blocs antérieurs au dernier instantané |
+| `--archive` | désactivé | pas d’instantané : rejoue toute l’histoire au démarrage et indexe chaque transaction |
+| `--trust-block H:HASH` | — | nœud neuf : télécharge auprès des pairs l’instantané du bloc `H` (multiple de 1024) dont le hash est `HASH` |
+
+### Instantanés d’état
+
+Comme Kaspa, un nœud ne recharge pas toute l’histoire. Tous les 1024 blocs, il écrit l’état qui suit le bloc dans
+`data/snapshots/HAUTEUR.snap` (écriture atomique, les deux derniers sont gardés). Au redémarrage, il charge le plus
+récent qui se vérifie, puis ne rejoue que les blocs suivants. Les blocs plus anciens restent sur disque et sont relus
+à la demande (`getBlock`, `getTransaction`) ; ils ne sont plus en mémoire.
+
+Un instantané est vérifié avant usage : son état, une fois le scellement du bloc annulé, doit donner le `stateHash`
+de l’en-tête, et le resceller doit redonner l’instantané. L’état entier est ainsi lié au hash du bloc. Un fichier
+modifié, tronqué ou d’une autre chaîne est ignoré : le nœud prend le précédent, ou rejoue depuis la genèse.
+
+`--prune` tronque le journal à chaque instantané : le disque ne garde que l’état et les blocs récents. Un nœud élagué
+ne sert plus les anciens blocs ni l’historique des transactions plus anciennes ; il peut toujours valider.
+
+Démarrer un nœud neuf sans rejouer l’histoire : demander à un opérateur de confiance le hash d’un bloc multiple de
+1024 (`getBlock`), puis
+
+```sh
+btcf-node run --dir .localnet/obs --genesis .localnet/genesis.json --p2p 127.0.0.1:9110 \
+  --peer 127.0.0.1:9100 --trust-block 1024:HASH
+```
+
+Le nœud télécharge l’instantané par morceaux de 4 Mo, vérifie qu’il correspond à `HASH`, puis rattrape les blocs
+suivants normalement. C’est une confiance explicite dans ce hash (comme le state sync de Cosmos ou le checkpoint
+sync d’Ethereum) : voir `docs/THREAT_MODEL.md`.
+
+Le format d’état a changé (`btcf-state-v2`) : un `.localnet` créé avant doit être effacé (`scripts/localnet.sh reset`).
 
 ## Portefeuille
 

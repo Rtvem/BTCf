@@ -69,6 +69,11 @@ minute, pour montrer que le réseau vit) : une chaîne inactive ne grossit presq
 même machine de 6 Go, transferts ed25519) : 4 000 transferts finalisés en 1,8 s, environ 2 200 tx/s
 (`cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`).
 
+**Pas de rechargement de toute l'histoire.** Comme Kaspa, un nœud écrit un instantané de l'état tous les 1024 blocs,
+lié au hash du bloc. Au redémarrage, il le charge et ne rejoue que les blocs suivants. `--prune` efface les blocs
+plus anciens. Un nœud neuf peut partir de l'instantané d'un bloc dont il connaît le hash (`--trust-block H:HASH`)
+au lieu de rejouer depuis la genèse. Voir `docs/CLI.md` (instantanés d'état).
+
 **Réseau local** (WSL/Linux) : `scripts/localnet.sh start` lance 4 validateurs, un `bitcoind` regtest isolé, un pont
 par validateur et l'interface sur <http://127.0.0.1:8899/>. `scripts/btc-regtest.sh` joue le portefeuille Bitcoin de
 test (envoi d'une émission, minage).

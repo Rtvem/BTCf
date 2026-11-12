@@ -60,6 +60,9 @@ struct Sim {
     last: Option<Transaction>,
     blocks: Vec<(BlockContext, Vec<Transaction>, Hash)>,
     included: usize,
+    genesis: Genesis,
+    /// What sealing the last block overwrote.
+    unseal: Unseal,
 }
 
 impl Sim {
@@ -76,6 +79,8 @@ impl Sim {
         };
         Self {
             rt: Runtime::new(&genesis).unwrap(),
+            genesis,
+            unseal: Unseal::default(),
             validators,
             users,
             slot: 0,
@@ -121,7 +126,7 @@ impl Sim {
         self.rt.check_invariants().unwrap();
         self.slot += 1;
         let hash = self.rt.state_hash();
-        self.rt.seal(&ctx, hash);
+        self.unseal = self.rt.seal(&ctx, hash);
         self.blocks.push((ctx, if included { vec![tx.clone()] } else { vec![] }, hash));
         self.last = Some(tx);
     }
@@ -260,4 +265,47 @@ fn a_long_soak_of_ten_thousand_operations() {
     assert!(sim.included > 2_000, "only {} transactions were included", sim.included);
     let l = sim.rt.bank().ledger();
     println!("soak: {} included, epoch {}, supply {}, reserve {}", sim.included, l.epoch, l.supply, l.reserve_total);
+}
+
+#[test]
+fn a_snapshot_restores_the_state_and_its_block_commitment() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let mut sim = Sim::new();
+    for _ in 0..1_500 {
+        let op = op().new_tree(&mut runner).unwrap().current();
+        sim.apply(&op);
+    }
+    let (ctx, _, block_hash) = sim.blocks.last().cloned().unwrap();
+    let bytes = sim.rt.snapshot();
+    let back = Runtime::from_snapshot(&sim.genesis, &bytes).unwrap();
+    assert_eq!(back, sim.rt);
+    // The block's hash here is its pre-seal state hash: unsealing gives that state back exactly.
+    let pre = back.unsealed(&block_hash, &sim.unseal).unwrap();
+    assert_eq!(pre.state_hash(), block_hash);
+    let mut again = pre.clone();
+    assert_eq!(again.seal(&ctx, block_hash), sim.unseal);
+    assert_eq!(again, sim.rt);
+    assert!(back.unsealed(&block_hash, &Unseal::default()).is_none_or(|rt| rt.state_hash() != block_hash));
+    assert!(back.unsealed(&Hash::new_from_array([9; 32]), &sim.unseal).is_none(), "sealed with another block");
+
+    // Another chain, and any altered byte: refused, or a different state.
+    let other = Genesis { fee_per_signature: 4, ..sim.genesis.clone() };
+    assert_eq!(Runtime::from_snapshot(&other, &bytes), Err(SnapshotError::OtherChain));
+    let mut changed = 0;
+    for i in (4..bytes.len()).step_by(bytes.len() / 400 + 1) {
+        let mut bad = bytes.clone();
+        bad[i] ^= 0x10;
+        if let Ok(rt) = Runtime::from_snapshot(&sim.genesis, &bad) {
+            if rt.unsealed(&block_hash, &sim.unseal).map(|r| r.state_hash()) == Some(block_hash) {
+                let (a, b) = (format!("{:#?}", sim.rt), format!("{rt:#?}"));
+                let diff: Vec<_> = a.lines().zip(b.lines()).enumerate().filter(|(_, (x, y))| x != y).take(3).collect();
+                let ctx: Vec<_> = diff.first().map(|(n, _)| a.lines().skip(n.saturating_sub(12)).take(13).collect()).unwrap_or_default();
+                panic!("byte {i}: same state hash; differs at {diff:?}\n{}", ctx.join("\n"));
+            }
+            changed += 1;
+        }
+    }
+    println!("snapshot: {} bytes, {changed} single-byte alterations decoded and were caught by the hash", bytes.len());
 }
