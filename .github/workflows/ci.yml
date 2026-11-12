@@ -1,0 +1,56 @@
+# Every push and pull request: the Rust workspace (with an isolated Bitcoin regtest node for the
+# bridge tests), the Python reference model and the TypeScript SDK. Test networks only.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Bitcoin Core (regtest, checksum-verified)
+        run: bash crates/btcf-bitcoin/install-bitcoin.sh
+      - name: Tests
+        run: |
+          export PATH="$HOME/.local/opt/bitcoin/bin:$PATH"
+          cargo test --release --workspace --no-fail-fast
+
+  reference-and-sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Python reference model
+        run: python3 reference/test_ref.py
+      - name: SDK
+        working-directory: packages/sdk
+        run: node --test src/*.test.ts
+      - name: Web interface build
+        run: node apps/web/build.mjs
