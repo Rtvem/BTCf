@@ -101,10 +101,22 @@ export class BtcfRpc {
     const signature = await this.call<string>('sendTransaction', [toBase64(tx.wire), { encoding: 'base64' }]);
     const acceptedMs = performance.now() - t0;
     if (signature !== base58Encode(tx.signature)) throw new Error('the node returned another signature');
+    // The transaction is out: a status read that fails (slow or briefly unreachable node) is retried
+    // until the deadline rather than reported as a failed send.
+    let lastError: unknown = null;
     for (;;) {
-      const s = await this.status(signature);
+      let s: { err: string | null } | null = null;
+      try {
+        s = await this.status(signature);
+        lastError = null;
+      } catch (e) {
+        lastError = e;
+      }
       if (s) return { signature, acceptedMs, finalizedMs: performance.now() - t0, err: s.err };
-      if (performance.now() - t0 > timeoutMs) throw new Error(`transaction ${signature} not finalized after ${timeoutMs} ms`);
+      if (performance.now() - t0 > timeoutMs) {
+        const why = lastError instanceof Error ? ` (${lastError.message})` : '';
+        throw new Error(`transaction ${signature} not finalized after ${timeoutMs} ms${why}`);
+      }
       await new Promise((r) => setTimeout(r, 100));
     }
   }

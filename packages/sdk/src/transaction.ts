@@ -5,7 +5,17 @@
 // by key bytes.
 
 import { base58Decode } from './encoding.ts';
+import { pqAuthPlaceholder, PQ_PROGRAM } from './instructions.ts';
 import { compareBytes, Keypair, PublicKey } from './keys.ts';
+
+/** ML-DSA-65 signature length (FIPS 204). */
+export const PQ_SIGNATURE_LEN = 3309;
+
+/** An account's ML-DSA signer. `sign` covers the message with every PQ instruction still empty. */
+export interface PqSigner {
+  owner: PublicKey;
+  sign(payload: Uint8Array): Uint8Array | Promise<Uint8Array>;
+}
 
 export interface AccountMeta {
   pubkey: PublicKey;
@@ -19,8 +29,9 @@ export interface Instruction {
   data: Uint8Array;
 }
 
-/** Transactions larger than this are rejected by the node (same limit as Solana). */
-export const MAX_TX_SIZE = 1232;
+/** Transactions larger than this are rejected by the runtime (`btcf_runtime::MAX_TX_SIZE`).
+ *  An ML-DSA-65 signature alone is 3309 bytes, so this is not Solana's 1232. */
+export const MAX_TX_SIZE = 12 * 1024;
 
 export function compactU16(n: number): number[] {
   if (n < 0 || n > 0xffff) throw new Error('compact-u16 out of range');
@@ -107,9 +118,30 @@ export interface SignedTransaction {
  * Signs `instructions`. The fee payer (`signers[0]`) pays the network fee in BTCf; any other
  * required signer must be among `signers`.
  */
-export async function signTransaction(instructions: Instruction[], signers: Keypair[], recentBlockhash: string): Promise<SignedTransaction> {
+export async function signTransaction(
+  instructions: Instruction[],
+  signers: Keypair[],
+  recentBlockhash: string,
+  pq: PqSigner[] = [],
+): Promise<SignedTransaction> {
   if (signers.length === 0) throw new Error('at least one signer (the fee payer)');
-  const message = compileMessage(instructions, signers[0].publicKey, recentBlockhash);
+  const payer = signers[0].publicKey;
+  const body = pq.length === 0 ? instructions : [...instructions, ...pq.map((p) => pqAuthPlaceholder(p.owner))];
+  const payload = compileMessage(body, payer, recentBlockhash);
+  let message = payload;
+  if (pq.length !== 0) {
+    const pending = await Promise.all(pq.map(async (p) => ({ owner: p.owner, sig: await p.sign(payload.bytes), used: false })));
+    const filled = body.map((ix) => {
+      if (!ix.programId.equals(PQ_PROGRAM) || ix.data.length !== 0 || ix.accounts.length !== 1) return ix;
+      const hit = pending.find((s) => !s.used && s.owner.equals(ix.accounts[0].pubkey));
+      if (!hit) throw new Error(`missing ML-DSA signature of ${ix.accounts[0].pubkey.toBase58()}`);
+      if (hit.sig.length !== PQ_SIGNATURE_LEN) throw new Error(`an ML-DSA-65 signature is ${PQ_SIGNATURE_LEN} bytes`);
+      hit.used = true;
+      return { ...ix, data: hit.sig };
+    });
+    if (pending.some((s) => !s.used)) throw new Error('an ML-DSA signature had no placeholder');
+    message = compileMessage(filled, payer, recentBlockhash);
+  }
   const sigs: Uint8Array[] = [];
   for (const key of message.accountKeys.slice(0, message.numRequiredSignatures)) {
     const kp = signers.find((s) => s.publicKey.equals(key));

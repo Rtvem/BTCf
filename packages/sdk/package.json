@@ -5,9 +5,13 @@
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "main": "src/index.ts",
-  "exports": { ".": "./src/index.ts" },
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "scripts": {
     "test": "node --test src/*.test.ts"
   },
-  "engines": { "node": ">=23.6" }
+  "engines": {
+    "node": ">=23.6"
+  }
 }
