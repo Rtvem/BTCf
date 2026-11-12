@@ -17,15 +17,39 @@ struct Chain {
 
 impl Chain {
     fn new(n: usize) -> Self {
+        Self::build(n, false)
+    }
+
+    /// Genesis validator `i` holds Bitcoin key `btc_key(i + 1)`: the first reserve multisig.
+    fn with_bitcoin(n: usize) -> Self {
+        Self::build(n, true)
+    }
+
+    fn build(n: usize, bitcoin: bool) -> Self {
         let validators: Vec<Keypair> = (0..n).map(|i| Keypair::new_from_array([i as u8 + 1; 32])).collect();
+        let bitcoin_keys = match bitcoin {
+            true => validators.iter().enumerate().map(|(i, k)| (k.pubkey(), btc_key(i as u8 + 1).to_vec())).collect(),
+            false => Vec::new(),
+        };
         let genesis = Genesis {
             genesis_ts: T0,
             params: GenesisParams::default(),
             validators: validators.iter().map(|k| k.pubkey()).collect(),
             fee_per_signature: 5,
             pq_keys: Vec::new(),
+            bitcoin_keys,
         };
         Self { rt: Runtime::new(&genesis).unwrap(), validators, slot: 0, now: T0, deposits: 0 }
+    }
+
+    /// Moves the clock to `t`, closing every epoch that ends on the way (as the bridges do).
+    fn advance_to(&mut self, t: i64) {
+        self.now = t;
+        let anyone = self.validators[0].insecure_clone();
+        while self.rt.bank().ledger().epoch_end_ts().unwrap() <= self.now {
+            let tx = self.tx(&[ix::advance_epoch()], &[&anyone]);
+            assert_eq!(self.run(&tx).unwrap().status, Ok(()));
+        }
     }
 
     fn ctx(&self) -> BlockContext {
@@ -86,6 +110,12 @@ impl Chain {
         let tx = self.tx(&[ix::deposit(to, txid, 0, sats, &keys(&q))], &refs(&q));
         self.run(&tx).unwrap()
     }
+}
+
+fn btc_key(i: u8) -> [u8; 33] {
+    let mut k = [i; 33];
+    k[0] = 2;
+    k
 }
 
 fn keys(k: &[Keypair]) -> Vec<Pubkey> {
@@ -376,6 +406,84 @@ fn a_new_validator_locks_one_btc_and_cannot_give_a_signing_key_yet() {
     let tx = c.pq_tx(&[ix::leave(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     assert!(c.rt.bank().candidates().is_empty());
+}
+
+#[test]
+fn the_reserve_multisig_follows_the_active_validators() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let first = c.rt.custody().clone();
+    assert_eq!((first.threshold, first.keys.len()), (3, 4));
+    assert_eq!(c.rt.target_custody(), first, "nothing to move while the validators are the genesis ones");
+    let alice = Keypair::new_from_array([60; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+
+    // A validator leaves: the reserve must move to the 3-of-3 multisig of the other three.
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &v[3].pubkey(), 1_000)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let tx = c.tx(&[ix::leave(&v[3].pubkey())], &[&v[3]]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let next = c.rt.target_custody();
+    assert_eq!((next.threshold, next.keys.len()), (3, 3));
+    assert!(!next.keys.contains(&btc_key(4)));
+    assert_eq!(c.rt.custody(), &first, "the reserve stays with the old multisig until the move is attested");
+
+    let attest = |c: &mut Chain, k: &Keypair, txid: [u8; 32], target: [u8; 32]| {
+        let tx = c.tx(&[ix::attest_rotation(txid, 1_000, target, &k.pubkey())], &[k]);
+        c.run(&tx)
+    };
+    let stale = first.hash();
+    assert_eq!(attest(&mut c, &v[0], [7; 32], stale), Err(TxError::Bank("StaleRotation".into())));
+    let tx = c.tx(&[ix::attest_rotation([0; 32], 0, next.hash(), &v[0].pubkey())], &[&v[0]]);
+    assert_eq!(c.run(&tx), Err(TxError::Bank("ReserveNotEmpty".into())), "a full reserve moves by a Bitcoin transaction");
+    assert!(attest(&mut c, &v[3], [7; 32], next.hash()).is_err(), "a validator that left does not attest");
+    assert_eq!(attest(&mut c, &v[0], [7; 32], next.hash()).unwrap().status, Ok(()));
+    assert_eq!(attest(&mut c, &v[1], [7; 32], next.hash()).unwrap().status, Ok(()));
+    assert_eq!(c.rt.custody(), &first);
+    assert_eq!(attest(&mut c, &v[2], [7; 32], next.hash()).unwrap().status, Ok(()));
+    assert_eq!(c.rt.custody(), &next, "3 of 3 attested: the new multisig holds the reserve");
+    assert_eq!(c.rt.retired_custody(), Some(&first));
+    assert_eq!(c.rt.target_custody(), next);
+    assert_eq!(c.rt.bank().ledger().reserve_total, UNIT - 1_000, "the miners' fee is written off");
+    assert!(c.rt.attestations().is_empty());
+    assert!(attest(&mut c, &v[0], [8; 32], next.hash()).is_err(), "nothing left to move");
+}
+
+#[test]
+fn a_seated_candidate_brings_its_bitcoin_key_into_the_reserve_multisig() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([61; 32]);
+    c.deposit(&alice.pubkey(), 2 * UNIT);
+    let pq = c.protect(&alice, 61);
+    let tx = c.pq_tx(&[ix::join(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    // Months 6 to 12: twenty correct checks of the latest block.
+    c.advance_to(T0 + 6 * EPOCH_SECONDS + 10);
+    for _ in 0..20 {
+        let tip = c.rt.latest_blockhash().to_bytes();
+        let tx = c.pq_tx(&[ix::check(&alice.pubkey(), tip)], &[&alice], &[(&alice, &pq)]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    // After a year: the Bitcoin key is accepted, and the next epoch change seats the candidate.
+    c.advance_to(T0 + 12 * EPOCH_SECONDS + 10);
+    let tx = c.pq_tx(&[ix::declare_signer(&alice.pubkey(), btc_key(9))], &[&alice], &[(&alice, &pq)]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(!c.rt.bank().validators().contains_key(&alice.pubkey()));
+    let end = c.rt.bank().ledger().epoch_end_ts().unwrap();
+    c.advance_to(end);
+    assert!(c.rt.bank().validators().contains_key(&alice.pubkey()), "seated");
+    assert_eq!(c.rt.btc_keys().get(&alice.pubkey()), Some(&btc_key(9)));
+    let next = c.rt.target_custody();
+    assert_eq!((next.threshold, next.keys.len()), (4, 5), "4 of 5 with the newcomer's key");
+    assert!(next.keys.contains(&btc_key(9)));
+    assert_ne!(c.rt.custody(), &next);
+    // The four genesis validators (a quorum of five) attest the move.
+    for k in &v {
+        let tx = c.tx(&[ix::attest_rotation([5; 32], 0, next.hash(), &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    assert_eq!(c.rt.custody(), &next, "the newcomer now co-signs the reserve");
 }
 
 #[test]

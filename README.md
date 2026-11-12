@@ -27,7 +27,7 @@ et l'atteste ; au quorum `floor(2n/3)+1`, la chaîne émet les BTCf au taux cour
 même sortie Bitcoin n'émet qu'une fois.
 
 ```sh
-btcf mint-info --key moi.json --bridge .localnet/bridge.json      # adresse de la caisse + OP_RETURN
+btcf mint-info --key moi.json                                     # adresse de la caisse (lue sur la chaîne) + OP_RETURN
 bitcoin-cli -regtest -named send outputs='[{"<caisse>":0.5},{"data":"<op_return>"}]'
 ```
 
@@ -44,9 +44,16 @@ btcf redeem --key moi.json --amount 0.2 --address bcrt1q...
 `unstake`, `claim`, `advance-epoch`, `claim-rewards`. Guide complet : `docs/CLI.md`.
 
 **Validateurs.** Pour entrer, un compte verrouille l'équivalent de 1 BTC en BTCf au taux du moment (`btcf join`) ;
-la mise est rendue s'il s'arrête (`btcf leave`). Six mois sans rôle, puis six mois de vérifications (`btcf verify`).
-Après un an, et seulement avec au moins 95 % de vérifications justes sur au moins 20, il donne sa clé Bitcoin
-(`btcf declare-signer`) et entre dans l'ensemble qui vote les blocs et les envois. La clé n'est pas demandée avant.
+la mise est rendue s'il s'arrête (`btcf leave`). Six mois sans rôle, puis six mois de vérifications. Après un an, et
+seulement avec au moins 95 % de vérifications justes sur au moins 20, il donne sa clé Bitcoin et entre dans
+l'ensemble qui vote les blocs et les envois. La clé n'est pas demandée avant. Le pont du candidat fait tout cela
+seul (une vérification par heure, puis la clé de son fichier `bitcoin.key`) ; `btcf verify` et
+`btcf declare-signer` restent disponibles à la main. Il ferme aussi chaque époque mensuelle.
+
+**La caisse suit les validateurs.** Le multisig de la caisse est celui des clés des validateurs actifs, enregistré
+sur la chaîne. Quand un validateur entre ou part, les ponts déplacent toute la réserve vers le nouveau multisig, en
+une transaction Bitcoin signée par l'ancien, et la chaîne bascule quand le quorum l'a vérifiée. L'adresse de la
+caisse change donc : `btcf mint-info` la lit sur la chaîne.
 
 **Résistance quantique.** Les signatures de la chaîne sont hybrides : ed25519 et ML-DSA-65 (NIST FIPS 204). Les
 validateurs ont chacun une clé ML-DSA indépendante dès la genèse ; propositions, votes, certificats de bloc et

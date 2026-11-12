@@ -63,6 +63,7 @@ fn config() -> WatchConfig {
         confirmations: 3,
         minimum_sats: 10_000,
         scripts: BTreeMap::from([(f.script([7; 32]).unwrap().to_p2wsh(), [7; 32])]),
+        start_height: 0,
     }
 }
 #[test]
@@ -119,6 +120,33 @@ fn watcher_restart_reorg_and_corruption() {
     std::fs::write(&path, b"broken").unwrap();
     assert!(DepositWatcher::open(&path, cfg).is_err());
 }
+#[test]
+fn the_watcher_reads_from_its_start_height_and_only_new_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = WatchConfig { start_height: 3, ..config() };
+    let script = cfg.scripts.keys().next().unwrap().clone();
+    let chain = Chain::new();
+    chain.push(vec![common::tx(script.clone(), 20_000, 1)]); // height 1: before the start
+    chain.push(vec![]);
+    let mut w = DepositWatcher::open(dir.path().join("w.json"), cfg).unwrap();
+    assert!(w.poll(&chain).unwrap().is_empty(), "the chain has not reached the start height");
+    chain.push(vec![]);
+    chain.push(vec![common::tx(script, 30_000, 2)]); // height 4
+    assert!(w.poll(&chain).unwrap().is_empty());
+    let seen: Vec<u64> = w.deposits().map(|d| d.sats).collect();
+    assert_eq!(seen, vec![30_000], "only blocks from the start height are read");
+    chain.push(vec![]);
+    chain.push(vec![]);
+    let events = w.poll(&chain).unwrap();
+    assert!(matches!(&events[..], [Event::Confirmed(d)] if d.sats == 30_000 && d.height == 4));
+    let d = w.deposits().next().unwrap().outpoint;
+    assert_eq!(w.status(d), Some(DepositStatus::Confirmed { confirmations: 3 }));
+    // A reorganisation below the deposit, above the start: it is read again from the fork.
+    chain.0.borrow_mut().truncate(4);
+    assert!(matches!(&w.poll(&chain).unwrap()[..], [Event::ReorgAlert(_)]));
+    assert!(w.deposits().next().is_none());
+}
+
 #[test]
 fn psbt_authorization_and_signatures() {
     let (f, keys) = common::keys();

@@ -72,6 +72,7 @@ impl Sim {
             validators: validators.iter().map(|k| k.pubkey()).collect(),
             fee_per_signature: 3,
             pq_keys: Vec::new(),
+            bitcoin_keys: Vec::new(),
         };
         Self {
             rt: Runtime::new(&genesis).unwrap(),

@@ -445,23 +445,23 @@ impl<V: ValidatorId> Bank<V> {
     }
 
     /// Seats candidates who may vote and have given their multisig key. Up to 16.
-    pub fn seat_ready(&mut self, now: i64) -> Result<Vec<V>> {
-        let mut ready: Vec<V> = self
+    /// Returns each seated validator with that key: from now on it co-signs the reserve.
+    pub fn seat_ready(&mut self, now: i64) -> Result<Vec<(V, [u8; 33])>> {
+        let ready: Vec<(V, [u8; 33])> = self
             .candidates
             .iter()
-            .filter(|(_, c)| eligible(now, c) && c.signing_key.is_some())
-            .map(|(v, _)| *v)
+            .filter(|(_, c)| eligible(now, c))
+            .filter_map(|(v, c)| c.signing_key.map(|k| (*v, k)))
             .collect();
-        ready.sort();
         let mut seated = Vec::new();
-        for v in ready {
+        for (v, key) in ready {
             if self.validators.len() >= MAX_VALIDATORS {
                 break;
             }
             self.candidates.remove(&v);
             self.validators.insert(v, 0);
             self.balances.entry(v).or_insert(0);
-            seated.push(v);
+            seated.push((v, key));
         }
         Ok(seated)
     }
@@ -652,7 +652,7 @@ mod tests {
         }
         assert!(b.seat_ready(T0 + VOTE_AFTER).unwrap().is_empty());
         b.declare_signing_key(T0 + VOTE_AFTER, 9, key).unwrap();
-        assert_eq!(b.seat_ready(T0 + VOTE_AFTER).unwrap(), vec![9]);
+        assert_eq!(b.seat_ready(T0 + VOTE_AFTER).unwrap(), vec![(9, key)]);
         assert!(b.validators().contains_key(&9));
         assert_eq!(bond_covering_one_btc(2 * UNIT, 4 * UNIT).unwrap(), 2 * UNIT);
         b.check_invariants().unwrap();

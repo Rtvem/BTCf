@@ -40,6 +40,7 @@ impl Net {
             validators: keys.iter().map(|k| k.pubkey()).collect(),
             fee_per_signature: FEE,
             pq_keys: Vec::new(),
+            bitcoin_keys: Vec::new(),
         };
         // Tests run in parallel in one process: a counter keeps their block logs apart.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

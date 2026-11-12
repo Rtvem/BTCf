@@ -243,6 +243,18 @@ pour le multisig de la caisse. Avant ce droit de vote, cette clé n'est pas dema
 
 Seuil : `q = floor(2n/3) + 1` attestations distinctes pour toute action.
 
+Multisig de la caisse : la chaîne enregistre la clé Bitcoin de chaque validateur (dans la genèse, ou par
+`DeclareSigner` puis admission au changement d'époque) et le multisig qui détient la réserve (`custody`). Le multisig
+cible est celui des clés des validateurs actifs, seuil `floor(2k/3) + 1` sur `k` clés. Quand il diffère de `custody`
+(admission, départ, `SetValidators`), le coordinateur (premier validateur actif, par compte, qui détient une clé de
+`custody`) construit une transaction Bitcoin qui dépense toutes les UTXO de `custody` vers l'adresse de réserve cible,
+moins les frais de minage configurés ; chaque pont la reconstruit et ne cosigne qu'une transaction identique. Une fois
+confirmée, chaque validateur actif l'atteste (`AttestRotation { btc_txid, fee_sats, target }`, `target` = hash du
+multisig cible) ; au quorum, `custody` devient la cible, l'ancien multisig est gardé (`retired`) pour vérifier les
+paiements faits juste avant, et les frais sont constatés en dépréciation de réserve. Une réserve vide change de mains
+sans transaction (`btc_txid` nul). Pendant le déplacement, les émissions vont à la nouvelle adresse et les retraits
+attendent.
+
 Signatures post-quantiques : chaque validateur a une clé ML-DSA-65 (FIPS 204) enregistrée (dans la genèse, ou par
 `RegisterPqKey` avant `Join`, qui est refusé sans). Ses propositions, votes et précommits portent une signature
 ed25519 **et** une signature ML-DSA ; un certificat de bloc n'est valide que si chacun de ses `q` précommits porte les

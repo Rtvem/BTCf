@@ -57,7 +57,7 @@ start_bitcoind() {
   fi
   echo "regtest wallet funding, mining address $mine"
   echo "mint test BTCf: one Bitcoin transaction paying the reserve and naming your BTCf address in OP_RETURN"
-  echo "  (btcf mint-info --key FILE --bridge $dir/bridge.json prints both), e.g.:"
+  echo "  (btcf mint-info --key FILE prints both; the reserve follows the active validators, ask again before each mint), e.g.:"
   echo "  bitcoin-cli -regtest -rpcconnect=127.0.0.1 -rpcport=$btc_port -rpcuser=$btc_user -rpcpassword=$(btc_pass) -rpcwallet=funding -named send outputs='[{\"<reserve>\":0.5},{\"data\":\"<account-hex>\"}]'"
   echo "then mine 2 blocks before the validators mint"
 }

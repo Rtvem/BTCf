@@ -100,10 +100,14 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
         validators: keys.iter().map(|k| k.pubkey()).collect(),
         fee_per_signature: 1_000,
         pq_keys: keys.iter().zip(&pq).map(|(k, q)| (k.pubkey(), q.public_key().to_vec())).collect(),
+        bitcoin_keys: Vec::new(),
     };
     std::fs::write(net.join("genesis.json"), serde_json::to_vec(&genesis).unwrap()).unwrap();
     let cfg: BridgeConfig = btcf_bridge::init(&net, "regtest", 2, 10_000, 1_000).unwrap();
     assert_eq!(cfg.threshold, 3);
+    // `init` recorded the four Bitcoin keys in the genesis: the first reserve multisig is on chain.
+    let genesis: Genesis = serde_json::from_slice(&std::fs::read(net.join("genesis.json")).unwrap()).unwrap();
+    assert_eq!(genesis.bitcoin_keys.len(), 4);
 
     // Four nodes.
     let p2p: Vec<TcpListener> = (0..4).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
@@ -159,6 +163,13 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     let bob = Keypair::new_from_array([0xb0; 32]);
     let reserve = cfg.reserve_address().unwrap();
     assert!(reserve.starts_with("bcrt1"), "regtest reserve address: {reserve}");
+    let announced = node(0).call("btcf_getReserve", json!([])).unwrap();
+    assert_eq!(announced["address"], reserve, "the chain's multisig is the genesis one");
+    assert!(announced["rotation"].is_null());
+    // The coordinator is the first active validator by account; the bridge that fails below is another one.
+    let coordinator = announced["validators"][0]["pubkey"].as_str().unwrap().to_owned();
+    let coord = keys.iter().position(|k| k.pubkey().to_string() == coordinator).unwrap();
+    let downed = (coord + 1) % 4;
     send_mint(&wallet, &reserve, &alice.pubkey().to_bytes(), "0.5");
     rpc.call("generatetoaddress", json!([1, mining])).unwrap();
     thread::sleep(Duration::from_secs(2));
@@ -216,7 +227,7 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
 
     // 5. A validator's bridge fails, then a burst of withdrawals: the 3 remaining signers still
     //    reach the 3-of-4 threshold and pay every redemption, one Bitcoin transaction each.
-    down[3].store(true, Ordering::Relaxed);
+    down[downed].store(true, Ordering::Relaxed);
     thread::sleep(Duration::from_secs(1));
     let before = node(0).call("btcf_getLedger", json!([])).unwrap()["reserveTotal"].as_u64().unwrap();
     let burst: Vec<String> = (0..6).map(|_| wallet.call("getnewaddress", json!([])).unwrap().as_str().unwrap().to_owned()).collect();
@@ -249,12 +260,72 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     assert_eq!(ledger["reserveCommitted"], 0);
     assert_eq!(ledger["reserveTotal"].as_u64().unwrap(), before - owed);
     let status = wait_for("a reserve check after the burst", 60, || {
-        let v = RpcClient::new(&burls[1]).unwrap().call("bridge_status", json!([])).ok()?;
+        let v = RpcClient::new(&burls[coord]).unwrap().call("bridge_status", json!([])).ok()?;
         let r = v["state"]["reserve"].clone();
         (r["ledger_sats"] == ledger["reserveTotal"]).then_some(r)
     });
     assert_eq!(status["bitcoin_sats"], status["ledger_sats"], "after the burst, Bitcoin reserve == books: {status}");
     eprintln!("after 6 withdrawals with one bridge down: {status}");
+
+    // 6. That validator stops for good (`Leave`). The reserve multisig follows the active
+    //    validators: the coordinator moves the whole reserve to the 3-of-3 multisig of the three
+    //    remaining ones, signed by the current 3-of-4, and the chain records it once attested.
+    let leaver = keys[downed].pubkey();
+    send(&[ix::transfer(&alice.pubkey(), &leaver, UNIT / 100)], &[&alice]);
+    let id = btcf_node::keyfile::read_identity(&net.join(format!("v{downed}/identity.json"))).unwrap();
+    let id_pq = id.pq.clone().unwrap();
+    let c = node(0);
+    let tx = btcf_runtime::pq::sign_transaction(&[ix::leave(&leaver)], &[&id.key], &[(&leaver, &*id_pq)], c.latest_blockhash().unwrap());
+    let sig = c.send(&tx).unwrap();
+    c.wait(&sig, Duration::from_secs(30)).unwrap().0.unwrap();
+    let r = node(1).call("btcf_getReserve", json!([])).unwrap();
+    assert_eq!(r["custody"]["keys"].as_array().unwrap().len(), 4, "the reserve is still with the 3-of-4");
+    assert_eq!(r["rotation"]["keys"].as_array().unwrap().len(), 3, "it must move to the 3 active validators: {r}");
+    assert_eq!(r["rotation"]["threshold"], 3);
+    let new_reserve = r["rotation"]["address"].as_str().unwrap().to_owned();
+    assert_ne!(new_reserve, reserve);
+    assert_eq!(r["address"], new_reserve.as_str(), "mints already go to the new multisig");
+    let before = node(0).call("btcf_getLedger", json!([])).unwrap()["reserveTotal"].as_u64().unwrap();
+    let r = wait_for("the reserve move to be recorded on chain", 180, || {
+        rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let r = node(2).call("btcf_getReserve", json!([])).ok()?;
+        r["rotation"].is_null().then_some(r)
+    });
+    assert_eq!(r["custody"]["address"], new_reserve.as_str());
+    assert_eq!(r["custody"]["threshold"], 3);
+    assert_eq!(r["retired"]["keys"].as_array().unwrap().len(), 4);
+    let ledger = node(3).call("btcf_getLedger", json!([])).unwrap();
+    assert_eq!(ledger["reserveTotal"].as_u64().unwrap(), before - cfg.withdrawal_fee_sats, "only the miners' fee left the reserve");
+    // One UTXO scan at a time per Bitcoin node: retry while a bridge's runs.
+    let moved = wait_for("a UTXO scan", 30, || rpc.call("scantxoutset", json!(["start", [format!("addr({new_reserve})")]])).ok());
+    assert_eq!(btc_to_sats(&moved["total_amount"].to_string()).unwrap(), before - cfg.withdrawal_fee_sats, "all of it is at the new address");
+    eprintln!("reserve moved to the 3-of-3 multisig {new_reserve}");
+
+    // 7. The new multisig works: a redemption is paid by it (3 of 3 signatures) and a mint to it is credited.
+    let addr = wallet.call("getnewaddress", json!([])).unwrap().as_str().unwrap().to_owned();
+    let script = hex(wallet.call("getaddressinfo", json!([addr])).unwrap()["scriptPubKey"].as_str().unwrap());
+    send(&[ix::request_redeem(&alice.pubkey(), UNIT / 50, 0, script)], &[&alice]);
+    let payout = node(0).call("btcf_getRedeems", json!([])).unwrap()[0]["payoutSats"].as_u64().unwrap();
+    wait_for("a redemption paid by the new multisig", 120, || {
+        rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        node(2).call("btcf_getRedeems", json!([])).ok()?.as_array()?.is_empty().then_some(())
+    });
+    let got = btc_to_sats(&wallet.call("getreceivedbyaddress", json!([addr, 1])).unwrap().to_string()).unwrap();
+    assert_eq!(got, payout - cfg.withdrawal_fee_sats);
+    let bob_before = node(0).balance(&bob.pubkey()).unwrap()["btcf"].as_u64().unwrap();
+    send_mint(&wallet, &new_reserve, &bob.pubkey().to_bytes(), "0.1");
+    rpc.call("generatetoaddress", json!([2, mining])).unwrap();
+    wait_for("a mint to the new multisig", 60, || (node(1).balance(&bob.pubkey()).ok()?["btcf"].as_u64()? > bob_before).then_some(()));
+    let ledger = node(1).call("btcf_getLedger", json!([])).unwrap();
+    let status = wait_for("a reserve check after the move", 60, || {
+        let v = RpcClient::new(&burls[coord]).unwrap().call("bridge_status", json!([])).ok()?;
+        let r = v["state"]["reserve"].clone();
+        (r["ledger_sats"] == ledger["reserveTotal"]).then_some(r)
+    });
+    assert_eq!(status["bitcoin_sats"], status["ledger_sats"], "after the move, Bitcoin reserve == books: {status}");
+    eprintln!("after the move, a redemption and a mint: {status}");
 
     // Every node agrees.
     let tip = node(0).slot().unwrap();

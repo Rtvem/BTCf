@@ -18,8 +18,15 @@ validateur signe depuis son propre pont.
   rendue à l’arrêt (`Leave`, sans délai) et un validateur malveillant n’est pas puni économiquement par le protocole.
 - La période d’essai (vérifications du mois 6 au mois 12) mesure la présence, pas l’honnêteté : un candidat qui
   recopie le dernier hash de bloc réussit ses vérifications.
-- Un candidat admis entre dans l’ensemble qui produit les blocs, mais pas encore automatiquement dans le multisig
-  Bitcoin de la caisse (configuration des ponts) : cette rotation de clés reste une opération de la fédération.
+- Le multisig Bitcoin de la caisse suit les validateurs actifs : un candidat admis apporte sa clé, un validateur qui
+  part retire la sienne. La chaîne enregistre le multisig qui détient la réserve ; quand l’ensemble change, le
+  coordinateur déplace toute la réserve vers le nouveau multisig, en une transaction signée par l’ancien, et la chaîne
+  bascule quand un quorum l’a vérifiée sur Bitcoin (`AttestRotation`). Pendant le déplacement, les retraits attendent.
+  Un validateur qui part doit laisser tourner son pont jusqu’au déplacement s’il fait partie des `q` signatures
+  nécessaires ; sinon le seuil de l’ancien multisig peut ne plus être atteint.
+- Un envoi vers l’adresse de réserve d’un multisig remplacé n’est plus crédité. Les portefeuilles lisent l’adresse
+  sur la chaîne (`btcf_getReserve`) à chaque émission ; dès qu’un déplacement commence, c’est la nouvelle adresse qui
+  est annoncée.
 - L’absence de contrôle unilatéral de la réserve n’est pas l’absence de confiance : `q` signataires peuvent déplacer les sats.
 
 ## Ce que les règles empêchent

@@ -5,7 +5,7 @@
 //!   keygen --out FILE                         new test keypair (Solana JSON format) + ML-DSA-65 seed (FILE.pq.json)
 //!   pq-register --key FILE                    register the ML-DSA-65 key: from then on every tx needs both signatures
 //!   address --key FILE
-//!   mint-info --key FILE --bridge FILE         reserve address and existing account for a Bitcoin mint
+//!   mint-info --key FILE [--check-url URL]     reserve address (from the chain) and existing account for a Bitcoin mint
 //!   join --key FILE                            lock 1 BTC of BTCf to become a validator
 //!   verify --key FILE                          check the latest block during the probation
 //!   declare-signer --key FILE --btc-key HEX    multisig key, only after the right to vote
@@ -30,7 +30,6 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use btcf_node::bridge::BridgeConfig;
 use btcf_node::client::RpcClient;
 use btcf_node::keyfile::{self, format_amount, parse_amount};
 use btcf_node::types::Identity;
@@ -194,13 +193,16 @@ fn run(args: &Args) -> Result<(), String> {
         }
         "mint-info" => {
             let k = args.key("--key")?;
-            let cfg = BridgeConfig::load(&PathBuf::from(args.need("--bridge")?))?;
-            let reserve = cfg.reserve_address()?;
             let data: String = k.pubkey().to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            // The multisig of the active validators, as recorded on chain (it changes when they do).
             let announced = c.call("btcf_getReserve", json!([]))?;
-            let on_chain = announced["address"].as_str().unwrap_or("");
-            if on_chain != reserve {
-                return Err(format!("le nœud annonce la réserve {on_chain}, bridge.json donne {reserve}"));
+            let reserve = announced["address"].as_str().ok_or("ce nœud ne connaît pas de réserve Bitcoin")?.to_owned();
+            // Optional cross-check with a second source: a node of another validator.
+            if let Some(other) = args.value("--check-url") {
+                let theirs = RpcClient::new(&other)?.call("btcf_getReserve", json!([]))?;
+                if theirs["address"].as_str() != Some(reserve.as_str()) {
+                    return Err(format!("{other} annonce la réserve {}, ce nœud {reserve}", theirs["address"]));
+                }
             }
             println!("{}", k.pubkey());
             println!("réserve {reserve}");

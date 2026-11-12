@@ -69,6 +69,11 @@ pub enum BankInstruction {
     /// ed25519 and ML-DSA. The same transaction must carry a signature made by that key
     /// (proof of possession). Accounts: `[account (signer)]`.
     RegisterPqKey { key: Vec<u8> },
+    /// One validator's attestation that Bitcoin transaction `btc_txid` (all zeros if the reserve
+    /// is empty) moved the whole reserve to the multisig of the active validators, whose
+    /// `Custody::hash` is `target`. At quorum that multisig holds the reserve and the miners' fee
+    /// is written off. Accounts: `[validator (signer)]`.
+    AttestRotation { btc_txid: [u8; 32], fee_sats: u64, target: [u8; 32] },
 }
 
 impl BankInstruction {
@@ -88,6 +93,7 @@ impl BankInstruction {
                 | Self::SetValidators { .. }
                 | Self::AttestDeposit { .. }
                 | Self::AttestSettle { .. }
+                | Self::AttestRotation { .. }
         )
     }
 }
@@ -200,6 +206,10 @@ pub fn check(account: &Pubkey, hash: [u8; 32]) -> Instruction {
 
 pub fn leave(account: &Pubkey) -> Instruction {
     bank(BankInstruction::Leave, vec![AccountMeta::new(*account, true)])
+}
+
+pub fn attest_rotation(btc_txid: [u8; 32], fee_sats: u64, target: [u8; 32], validator: &Pubkey) -> Instruction {
+    bank(BankInstruction::AttestRotation { btc_txid, fee_sats, target }, vec![AccountMeta::new_readonly(*validator, true)])
 }
 
 pub fn attest_settle(id: u64, btc_txid: [u8; 32], validator: &Pubkey) -> Instruction {

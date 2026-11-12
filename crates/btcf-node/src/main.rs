@@ -58,6 +58,8 @@ fn genesis(args: &Args) -> Result<(), String> {
         validators: keys.iter().map(|k| k.pubkey()).collect(),
         fee_per_signature: fee,
         pq_keys: keys.iter().zip(&pq).map(|(k, q)| (k.pubkey(), q.public_key().to_vec())).collect(),
+        // Filled by `btcf-bridge init`, which creates the validators' Bitcoin keys.
+        bitcoin_keys: Vec::new(),
     };
     let path = out.join("genesis.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&genesis).unwrap()).map_err(|e| e.to_string())?;

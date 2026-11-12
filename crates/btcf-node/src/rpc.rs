@@ -224,6 +224,8 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                     "candidateSince": bank.candidates().get(k).map(|c| c.since),
                     "checks": bank.candidates().get(k).map(|c| c.hits + c.misses),
                     "signingKey": bank.candidates().get(k).and_then(|c| c.signing_key.map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())),
+                    "hits": bank.candidates().get(k).map(|c| c.hits),
+                    "bitcoinKey": rt.btc_keys().get(k).map(|b| hex(b)),
                 }))
                 .collect::<Vec<_>>()))
         }
@@ -259,8 +261,9 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
         }
         "btcf_getDepositAddress" => {
             let key = pubkey_param(params, 0)?;
+            let fed = crate::bridge::federation(rt.custody()).map_err(|e| RpcError(-32001, e))?;
             let b = node.bridge.as_mut().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
-            let (address, script) = b.register(key).map_err(|e| RpcError(-32001, e))?;
+            let (address, script) = b.register(key, &fed).map_err(|e| RpcError(-32001, e))?;
             Ok(json!({"address": address, "witnessScript": script, "network": b.config.network,
                       "confirmations": b.config.confirmations, "minDepositSats": b.config.min_deposit_sats}))
         }
@@ -269,11 +272,29 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
         }
         "btcf_getReserve" => {
             let l = rt.bank().ledger();
+            let network = node.bridge.as_ref().and_then(|b| b.config.network().ok());
+            // Federations as recorded on chain, with their Bitcoin address when this node knows the network.
+            let describe = |c: &btcf_runtime::Custody| {
+                let address = network.and_then(|n| crate::bridge::federation(c).and_then(|f| crate::bridge::reserve_address(n, &f)).ok());
+                json!({"threshold": c.threshold, "keys": c.keys.iter().map(|k| hex(k)).collect::<Vec<_>>(),
+                       "hash": hex(&c.hash()), "address": address})
+            };
+            let custody = describe(rt.custody());
+            let target = rt.target_custody();
+            let rotation = (target != *rt.custody() && !target.keys.is_empty()).then(|| describe(&target));
+            // Mints go to the federation the reserve is moving to, so that the move leaves nothing behind.
+            let address = rotation.as_ref().unwrap_or(&custody)["address"].clone();
+            let active = rt.bank().validators();
             Ok(json!({
-                "address": node.bridge.as_ref().and_then(|b| b.config.reserve_address().ok()),
+                "address": address,
                 "network": node.bridge.as_ref().map(|b| b.config.network.clone()),
-                "threshold": node.bridge.as_ref().map(|b| b.config.threshold),
-                "signers": node.bridge.as_ref().map(|b| b.config.bitcoin_keys.len()),
+                "threshold": rt.custody().threshold,
+                "signers": rt.custody().keys.len(),
+                "custody": custody,
+                "rotation": rotation,
+                "retired": rt.retired_custody().map(describe),
+                "validators": rt.btc_keys().iter().filter(|(v, _)| active.contains_key(v))
+                    .map(|(v, k)| json!({"pubkey": v.to_string(), "bitcoinKey": hex(k)})).collect::<Vec<_>>(),
                 "totalSats": l.reserve_total, "committedSats": l.reserve_committed,
                 "freeSats": l.reserve_free().unwrap_or(0),
             }))
@@ -305,9 +326,12 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                         "txid": btcf_runtime::txid_hex(txid), "vout": vout, "sats": sats, "recipient": recipient.to_string(), "attesters": by}),
                     btcf_runtime::Attestation::Settle { id, btc_txid } => json!({"kind": "settle", "id": id,
                         "txid": btcf_runtime::txid_hex(btc_txid), "attesters": by}),
+                    btcf_runtime::Attestation::Rotation { btc_txid, fee_sats, target } => json!({"kind": "rotation",
+                        "txid": btcf_runtime::txid_hex(btc_txid), "feeSats": fee_sats, "target": hex(target), "attesters": by}),
                 }
             })
-            .collect::<Vec<_>>())),        "btcf_getNetwork" => {
+            .collect::<Vec<_>>())),
+        "btcf_getNetwork" => {
             let validators = chain.validators();
             let n = validators.len();
             let mut f: Vec<u64> = node.finality_ms.iter().copied().collect();

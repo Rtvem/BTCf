@@ -97,6 +97,7 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
         confirmations: 3,
         minimum_sats: 10_000,
         scripts: BTreeMap::from([(script.to_p2wsh(), recipient)]),
+        start_height: 0,
     };
     let state = dir.path().join("watcher.json");
     let mut watcher = DepositWatcher::open(&state, cfg.clone()).unwrap();

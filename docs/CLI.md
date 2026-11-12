@@ -21,8 +21,10 @@ scripts/localnet.sh reset   # arrête les nœuds et efface .localnet/
 ```
 
 `start` exécute `btcf-node genesis --validators 4 --out .localnet`, puis quatre processus `btcf-node run`.
-Si `bitcoind` est installé, il lance aussi un nœud regtest isolé dans `.localnet/bitcoind`, écrit `.localnet/bridge.json`
-(quorum Bitcoin `floor(2n/3)+1`, 2 confirmations) et un pont par validateur. L’interface est alors
+Si `bitcoind` est installé, il lance aussi un nœud regtest isolé dans `.localnet/bitcoind`, crée la clé Bitcoin de
+chaque validateur (`btcf-bridge init`, qui l'inscrit dans `genesis.json` : c'est le premier multisig de la caisse),
+écrit `.localnet/bridge.json` (réseau, 2 confirmations, frais de minage ; `--start-height N` pour Signet, où les ponts
+ne lisent pas la chaîne depuis l'origine) et lance un pont par validateur. L’interface est alors
 `http://127.0.0.1:8899/`. Sans `bitcoind`, la chaîne démarre quand même, mais aucun dépôt ni rachat Bitcoin n’est possible.
 
 | Nœud | RPC | P2P | Journal |
@@ -93,11 +95,13 @@ Donne la clé Bitcoin compressée (33 octets) pour le multisig. Refusé avant le
 Arrête le validateur et rend la mise.
 `btcf leave --key alice.json`
 
-### `btcf mint-info --key FILE --bridge FILE`
+### `btcf mint-info --key FILE [--check-url URL]`
 L'adresse du compte existe déjà (`btcf address`). La commande affiche l'adresse de réserve et le `OP_RETURN` à
 mettre dans la même transaction Bitcoin. Un UTXO paie la réserve : ce montant est le collatéral. L'autre porte
 l'adresse déjà connue. Les validateurs, en voyant cette transaction, émettent les BTCf sur cette chaîne.
-`btcf mint-info --key alice.json --bridge .localnet/bridge.json`
+L'adresse de réserve est lue sur la chaîne : c'est le multisig des validateurs actifs, et elle change quand ils
+changent. Il faut donc la redemander avant chaque émission. `--check-url` la compare avec le nœud d'un autre validateur.
+`btcf mint-info --key alice.json --check-url http://127.0.0.1:8901`
 
 ### `btcf balance (--key FILE | PUBKEY)`
 Affiche le solde BTCf, les parts sBTCf et leur valeur.

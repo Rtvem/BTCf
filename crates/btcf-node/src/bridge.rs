@@ -25,6 +25,9 @@ pub struct BridgeConfig {
     pub min_deposit_sats: u64,
     /// Bitcoin network fee deducted from each redemption payout.
     pub withdrawal_fee_sats: u64,
+    /// First Bitcoin block the bridges read: 0 on regtest, a recent height on Signet.
+    #[serde(default)]
+    pub start_height: u64,
 }
 
 impl BridgeConfig {
@@ -79,6 +82,17 @@ impl BridgeConfig {
     }
 }
 
+/// The Bitcoin multisig of a [`btcf_runtime::Custody`] recorded on chain.
+pub fn federation(c: &btcf_runtime::Custody) -> Result<Federation, String> {
+    let keys = c.keys.iter().map(|k| PublicKey::from_slice(k).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+    Federation::new(c.threshold, keys).map_err(|e| e.to_string())
+}
+
+/// Reserve address (P2WSH) of a federation on `network`.
+pub fn reserve_address(network: Network, fed: &Federation) -> Result<String, String> {
+    btcf_bitcoin::reserve_address(network, fed.threshold, &fed.keys).map(|a| a.to_string()).map_err(|e| e.to_string())
+}
+
 /// The node's view: configuration plus the recipients it has handed deposit addresses to.
 pub struct NodeBridge {
     pub config: BridgeConfig,
@@ -97,10 +111,12 @@ impl NodeBridge {
         Self { config, recipients, registry }
     }
 
-    /// Deposit address of `recipient`, remembered so that the bridges watch it.
-    pub fn register(&mut self, recipient: Pubkey) -> Result<(String, String), String> {
-        let (ws, _) = self.config.deposit_scripts(&recipient)?;
-        let address = self.config.deposit_address(&recipient)?;
+    /// Deposit address of `recipient` under federation `fed`, remembered so that the bridges watch it.
+    pub fn register(&mut self, recipient: Pubkey, fed: &Federation) -> Result<(String, String), String> {
+        let ws = fed.script(recipient.to_bytes()).map_err(|e| e.to_string())?;
+        let address = btcf_bitcoin::deposit_address(self.config.network()?, recipient.to_bytes(), fed.threshold, &fed.keys)
+            .map_err(|e| e.to_string())?
+            .to_string();
         if self.recipients.insert(recipient) {
             if let Some(p) = &self.registry {
                 let list: Vec<String> = self.recipients.iter().map(|k| k.to_string()).collect();

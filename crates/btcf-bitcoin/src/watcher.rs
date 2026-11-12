@@ -15,6 +15,9 @@ pub struct WatchConfig {
     pub confirmations: u64,
     pub minimum_sats: u64,
     pub scripts: BTreeMap<ScriptBuf, [u8; 32]>,
+    /// First Bitcoin block read (on Signet, a height just before the federation's genesis).
+    #[serde(default)]
+    pub start_height: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Deposit {
@@ -94,7 +97,7 @@ impl DepositWatcher {
     }
     pub fn status(&self, outpoint: OutPoint) -> Option<DepositStatus> {
         let deposit = self.state.seen.get(&outpoint.to_string())?;
-        let confirmations = self.state.hashes.len() as u64 - deposit.height;
+        let confirmations = self.state.config.start_height + self.state.hashes.len() as u64 - deposit.height;
         Some(if confirmations >= self.state.config.confirmations {
             DepositStatus::Confirmed { confirmations }
         } else {
@@ -109,23 +112,38 @@ impl DepositWatcher {
     /// Reconcile journal with on-chain receipt IDs after a crash; never blindly attest a replay.
     pub fn poll(&mut self, chain: &impl ChainSource) -> Result<Vec<Event>> {
         let height = chain.height()?;
+        let start = self.state.config.start_height;
+        if height < start {
+            return Ok(vec![]);
+        }
         let tip = chain.block_hash(height)?;
         let mut next = self.state.clone();
-        // Full replay is intentional for this prototype; no unbounded reorg horizon assumption.
-        let mut hashes = vec![];
-        let mut seen = BTreeMap::new();
-        for h in 0..=height {
+        // `hashes[i]` is block `start + i`. Only the blocks above the last one still on the node's
+        // best chain are read: one hash comparison per poll when nothing was reorganised.
+        let mut keep = next.hashes.len().min((height - start) as usize + 1);
+        while keep > 0 && chain.block_hash(start + keep as u64 - 1)? != next.hashes[keep - 1] {
+            keep -= 1;
+        }
+        let mut hashes = next.hashes[..keep].to_vec();
+        let mut seen: BTreeMap<String, Deposit> = next
+            .seen
+            .iter()
+            .filter(|(_, d)| d.height < start + keep as u64)
+            .map(|(k, d)| (k.clone(), d.clone()))
+            .collect();
+        for h in start + keep as u64..=height {
             let hash = chain.block_hash(h)?;
             let block = chain.block(hash)?;
             if block.block_hash() != hash
-                || (h > 0 && block.header.prev_blockhash != hashes[(h - 1) as usize])
+                || (h > start && block.header.prev_blockhash != hashes[(h - start - 1) as usize])
             {
                 return Err(err("inconsistent chain snapshot"));
             }
             hashes.push(hash);
             for tx in &block.txdata {
                 let txid = tx.compute_txid();
-                if let Some(reserve) = next.config.scripts.iter().find(|(_, recipient)| **recipient == [0u8; 32]) {
+                // Every reserve script (recipient all zeros): during a rotation, the old and the new one.
+                for reserve in next.config.scripts.iter().filter(|(_, recipient)| **recipient == [0u8; 32]) {
                     if let Some(mint) = crate::parse_mint_message(tx, reserve.0) {
                         if mint.sats >= next.config.minimum_sats {
                             let outpoint = OutPoint { txid, vout: mint.vout };

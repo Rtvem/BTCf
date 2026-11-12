@@ -1,7 +1,7 @@
 //! `btcf-bridge`: Bitcoin keys of a local federation and the per-validator bridge daemon.
 //!
 //! ```text
-//! btcf-bridge init --dir .localnet [--network regtest] [--confirmations 2] [--min-deposit 10000] [--withdrawal-fee 1000]
+//! btcf-bridge init --dir .localnet [--network regtest] [--confirmations 2] [--min-deposit 10000] [--withdrawal-fee 1000] [--start-height N]
 //! btcf-bridge run --dir .localnet/v0 --config .localnet/bridge.json --node http://127.0.0.1:8899 [--node URL]... \
 //!     --bitcoind http://127.0.0.1:18443 --rpcuser USER --rpcpassword PASS \
 //!     --listen 127.0.0.1:9200 [--peer http://127.0.0.1:9201]... [--poll-ms 1000]
@@ -44,14 +44,20 @@ fn main() -> ExitCode {
     let r = match args.0.first().map(String::as_str) {
         Some("init") => (|| -> Result<(), String> {
             let dir = PathBuf::from(args.value("--dir").unwrap_or(".localnet".into()));
-            let cfg = btcf_bridge::init(
+            let mut cfg = btcf_bridge::init(
                 &dir,
                 &args.value("--network").unwrap_or("regtest".into()),
                 args.num("--confirmations", 2)?,
                 args.num("--min-deposit", 10_000)?,
                 args.num("--withdrawal-fee", 1_000)?,
             )?;
-            println!("federation {}-of-{} on {}: reserve {}", cfg.threshold, cfg.bitcoin_keys.len(), cfg.network, cfg.reserve_address()?);
+            // On Signet the bridges need not read the chain from its genesis.
+            let start = args.num("--start-height", 0)?;
+            if start > 0 {
+                cfg.start_height = start;
+                std::fs::write(dir.join("bridge.json"), serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+            }
+            println!("federation {}-of-{} on {}: reserve {} (keys recorded in genesis.json)", cfg.threshold, cfg.bitcoin_keys.len(), cfg.network, cfg.reserve_address()?);
             Ok(())
         })(),
         Some("run") => (|| -> Result<(), String> {
@@ -66,7 +72,7 @@ fn main() -> ExitCode {
             let mut bridge = Bridge::new(cfg, &dir, btc, nodes, peers)?;
             let listen = args.need("--listen")?;
             let addr = bridge.serve(TcpListener::bind(&listen).map_err(|e| format!("--listen {listen}: {e}"))?)?;
-            println!("bridge for validator {} listening on {addr}", bridge.shared.me);
+            println!("bridge for validator {} listening on {addr}", btcf_runtime::Signer::pubkey(&bridge.shared.validator));
             let poll = Duration::from_millis(args.num("--poll-ms", 1_000)?);
             loop {
                 bridge.step();

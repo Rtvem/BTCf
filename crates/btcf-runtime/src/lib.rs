@@ -59,6 +59,37 @@ pub struct RedeemRecord {
 pub enum Attestation {
     Deposit { txid: [u8; 32], vout: u32, sats: u64, recipient: Pubkey },
     Settle { id: u64, btc_txid: [u8; 32] },
+    /// Bitcoin transaction `btc_txid` moved the whole reserve to the federation whose
+    /// [`Custody::hash`] is `target`, paying `fee_sats` to miners.
+    Rotation { btc_txid: [u8; 32], fee_sats: u64, target: [u8; 32] },
+}
+
+/// A Bitcoin multisig of the reserve: compressed keys in ascending order and the signatures
+/// needed to spend, `floor(2n/3) + 1` like the chain's own quorum.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Custody {
+    pub threshold: u8,
+    pub keys: Vec<[u8; 33]>,
+}
+
+impl Custody {
+    pub fn of(keys: impl IntoIterator<Item = [u8; 33]>) -> Self {
+        let keys: Vec<[u8; 33]> = keys.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let threshold = if keys.is_empty() { 0 } else { (2 * keys.len() / 3 + 1) as u8 };
+        Self { threshold, keys }
+    }
+
+    /// Names a federation in `AttestRotation`, so that attestations made for a target that has
+    /// since changed (another validator seated or gone) cannot add up.
+    pub fn hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"btcf-custody-v1");
+        h.update([self.threshold]);
+        for k in &self.keys {
+            h.update(k);
+        }
+        h.finalize().into()
+    }
 }
 
 /// Chain parameters fixed at genesis.
@@ -72,6 +103,10 @@ pub struct Genesis {
     /// ML-DSA-65 public keys registered from the start (the genesis validators'), hex in JSON.
     #[serde(default, with = "hex_keys")]
     pub pq_keys: Vec<(Pubkey, Vec<u8>)>,
+    /// Compressed Bitcoin key (33 bytes, hex in JSON) of each genesis validator: the first
+    /// reserve multisig. Empty for a chain without a Bitcoin side.
+    #[serde(default, with = "hex_keys")]
+    pub bitcoin_keys: Vec<(Pubkey, Vec<u8>)>,
 }
 
 mod hex_keys {
@@ -233,6 +268,13 @@ pub struct Runtime {
     attestations: BTreeMap<Attestation, BTreeSet<Pubkey>>,
     /// Registered ML-DSA-65 public keys: such an account only signs with ed25519 *and* ML-DSA.
     pq_keys: BTreeMap<Pubkey, Arc<[u8]>>,
+    /// Bitcoin key of every validator seated with one (genesis or `DeclareSigner`).
+    btc_keys: BTreeMap<Pubkey, [u8; 33]>,
+    /// The multisig that holds the reserve now. When the active validators change it differs
+    /// from [`Runtime::target_custody`] until the bridges have moved the reserve (`AttestRotation`).
+    custody: Custody,
+    /// The multisig before the last rotation: payments it made before the move stay verifiable.
+    retired: Option<Custody>,
     /// Recent block hashes, oldest first, with the signatures processed under each.
     recent: VecDeque<(Hash, Vec<Signature>)>,
     slot: u64,
@@ -320,8 +362,22 @@ impl Runtime {
                 return Err(TxError::InvalidPqKey);
             }
         }
+        let mut btc_keys = BTreeMap::new();
+        for (who, key) in &genesis.bitcoin_keys {
+            let key: [u8; 33] = key.as_slice().try_into().map_err(|_| TxError::InvalidInstructionData)?;
+            if !matches!(key[0], 2 | 3) || !genesis.validators.contains(who) || btc_keys.insert(*who, key).is_some() {
+                return Err(TxError::InvalidInstructionData);
+            }
+        }
+        let custody = Custody::of(btc_keys.values().copied());
+        if custody.keys.len() != btc_keys.len() {
+            return Err(TxError::InvalidInstructionData);
+        }
         Ok(Self {
             pq_keys,
+            btc_keys,
+            custody,
+            retired: None,
             genesis_hash,
             fee_per_signature: genesis.fee_per_signature,
             bank,
@@ -353,6 +409,23 @@ impl Runtime {
 
     pub fn pq_keys(&self) -> &BTreeMap<Pubkey, Arc<[u8]>> {
         &self.pq_keys
+    }
+
+    pub fn btc_keys(&self) -> &BTreeMap<Pubkey, [u8; 33]> {
+        &self.btc_keys
+    }
+
+    pub fn custody(&self) -> &Custody {
+        &self.custody
+    }
+
+    pub fn retired_custody(&self) -> Option<&Custody> {
+        self.retired.as_ref()
+    }
+
+    /// The multisig the reserve must be in: the Bitcoin keys of the active validators.
+    pub fn target_custody(&self) -> Custody {
+        Custody::of(self.bank.validators().keys().filter_map(|v| self.btc_keys.get(v).copied()))
     }
 
     pub fn account(&self, key: &Pubkey) -> Account {
@@ -747,6 +820,7 @@ impl Runtime {
                     if !seated.is_empty() {
                         logs.push(format!("seated {} validator(s) into the signing set", seated.len()));
                     }
+                    self.btc_keys.extend(seated);
                     logs.push(format!(
                         "epoch {} closed: emission {} fsat (validators {}, stakers {})",
                         o.report.epoch, o.report.emission, o.report.validator_minted, o.report.staker_minted
@@ -797,6 +871,38 @@ impl Runtime {
                             logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", txid_hex(btc_txid)));
                         }
                         None => logs.push(format!("redeem #{id} payment attestation recorded")),
+                    }
+                }
+                BankInstruction::AttestRotation { btc_txid, fee_sats, target } => {
+                    ix.expect_len(1)?;
+                    let validator = ix.signer(0)?;
+                    let next = self.target_custody();
+                    if next == self.custody || next.hash() != *target || next.keys.is_empty() {
+                        return Err(TxError::Bank("StaleRotation".into()));
+                    }
+                    // Nothing to move: only an empty reserve may change hands without a Bitcoin transaction.
+                    if *btc_txid == [0; 32] && (*fee_sats != 0 || self.bank.ledger().reserve_total != 0) {
+                        return Err(TxError::Bank("ReserveNotEmpty".into()));
+                    }
+                    // Attestations towards a multisig that is no longer the target can never add up.
+                    self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { target: t, .. } if t != target));
+                    let key = Attestation::Rotation { btc_txid: *btc_txid, fee_sats: *fee_sats, target: *target };
+                    match self.attest(key, validator)? {
+                        Some(by) => {
+                            // The miners' fee leaves the reserve: a loss shared by all holders.
+                            if *fee_sats > 0 {
+                                self.bank.write_down_reserve(*fee_sats, &by)?;
+                            }
+                            self.retired = Some(std::mem::replace(&mut self.custody, next));
+                            self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { .. }));
+                            logs.push(format!(
+                                "reserve moved to the {}-of-{} multisig of the active validators by bitcoin tx {} (fee {fee_sats} sats)",
+                                self.custody.threshold,
+                                self.custody.keys.len(),
+                                txid_hex(btc_txid)
+                            ));
+                        }
+                        None => logs.push("reserve rotation attestation recorded".into()),
                     }
                 }
             },
@@ -886,6 +992,8 @@ impl Runtime {
         }));
         section(&mut h, b"bonds", self.bonds.iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"pq-keys", self.pq_keys.iter().map(|(k, key)| [k.as_ref(), Sha256::digest(key).as_slice()].concat()));
+        section(&mut h, b"btc-keys", self.btc_keys.iter().map(|(k, key)| [k.as_ref(), key.as_slice()].concat()));
+        section(&mut h, b"custody", std::iter::once(&self.custody).chain(&self.retired).map(|c| c.hash().to_vec()));
         section(&mut h, b"balances", self.bank.validator_balances().iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"tickets", self.bank.tickets().iter().map(|(id, t)| {
             [id.to_le_bytes(), t.assets.to_le_bytes(), t.unlock_ts.to_le_bytes()].concat()

@@ -44,7 +44,7 @@ frais.
 | `btcf_getTickets(owner?)` | `[ { id, owner, assets, unlockTs } ]` tickets de sortie du staking |
 | `btcf_getFees` | `{ feePerSignature, mintFeeBps, redeemFeeBps, minDepositSats, minRedeemSats, minStake, unbondingSeconds, btcConfirmations }` |
 | `btcf_getDepositAddress(pubkey)` | `{ address, script (hex) }` adresse Bitcoin P2WSH propre au bénéficiaire (SPEC §8) |
-| `btcf_getReserve` | `{ address, network, totalSats, committedSats, freeSats }` |
+| `btcf_getReserve` | `{ address, network, threshold, signers, custody, rotation, retired, validators, totalSats, committedSats, freeSats }` : `address` est l'adresse où émettre (celle du multisig cible pendant un déplacement) ; `custody`, `rotation` (ou `null`) et `retired` (ou `null`) décrivent chacun un multisig `{ threshold, keys, hash, address }` ; `validators` liste `{ pubkey, bitcoinKey }` des validateurs actifs |
 | `btcf_getNetwork` | `{ slot, timestamp, validators, quorum, producer, finalityMs }` |
 
 `btcf_getLedger` :
