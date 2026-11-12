@@ -1,4 +1,4 @@
-"""Génère les vecteurs de test différentiels BTCf dans `vectors/` (déterministe, graine fixe, SPEC v0.3).
+"""Génère les vecteurs de test différentiels BTCf dans `vectors/` (déterministe, graine fixe, SPEC v0.4).
 
 Usage :
     python gen_vectors.py                 # (ré)écrit vectors/*.json, vectors/MANIFEST.json, vectors/FORMAT.md
@@ -24,17 +24,16 @@ import btcf_ref as ref
 from btcf_ref import MAX_RESERVE_SATS, MAX_SUPPLY, Config, Ledger, LedgerError, quorum
 
 FORMAT = "btcf-vectors/2"
-SPEC_VERSION = "0.3"
+SPEC_VERSION = "0.4"
 BASE_SEED = 0xB7CF_2026
 SEQUENCES_ON_DISK = 4
 OPS_PER_SEQUENCE = 170
 MAX_FILE_BYTES = 600_000
 
-DAY = 86_400
 L = ref.EPOCH_SECONDS
 M64 = 2**64 - 1
 
-FORMAT_MD = """# Vecteurs de test BTCf — format `btcf-vectors/2` (SPEC v0.3)
+FORMAT_MD = """# Vecteurs de test BTCf — format `btcf-vectors/2` (SPEC v0.4)
 
 Fichiers générés par `reference/gen_vectors.py` (ne pas modifier à la main ; `python gen_vectors.py --check` vérifie
 qu'ils sont à jour). Un fichier par profil : `vectors/<profil>.json`. `MANIFEST.json` donne l'empreinte SHA-256 et les
@@ -48,8 +47,8 @@ Les seules valeurs JSON non-chaînes sont les objets et les tableaux.
 ## Fichier
 
 ```
-{ "format": "btcf-vectors/2", "spec": "0.3", "profile": "<nom>",
-  "constants": { RATE_DEN, MONTHLY_RATE_NUM, EPOCH_SECONDS, VALIDATOR_SHARE_BPS, BPS_DEN, VIRTUAL_SHARES,
+{ "format": "btcf-vectors/2", "spec": "0.4", "profile": "<nom>",
+  "constants": { RATE_DEN, EPOCH_RATE_NUM, EPOCH_SECONDS, VALIDATOR_SHARE_BPS, BPS_DEN, VIRTUAL_SHARES,
                  VIRTUAL_ASSETS, MAX_VALIDATORS, MIN_SUPPLY, MAX_RESERVE_SATS, MAX_SUPPLY },
   "sequences": [ <séquence>, … ] }
 ```
@@ -264,7 +263,7 @@ PROFILES = [
         validators=[4],
         amounts="normal",
         weights=_w(),
-        dt=3 * DAY, jump=0, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=10,
+        dt=L // 10, jump=0, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=10,
     ),
     dict(
         name="tiny",
@@ -276,7 +275,7 @@ PROFILES = [
         validators=[1, 3, 4],
         amounts="tiny",
         weights=_w(),
-        dt=3 * DAY, jump=0, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=15,
+        dt=L // 10, jump=0, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=15,
     ),
     dict(
         name="u64_edges",
@@ -284,7 +283,7 @@ PROFILES = [
         validators=[1, 4, 16],
         amounts="huge",
         weights=_w(deposit=22, write_up_reserve=3, write_down_reserve=2),
-        dt=3 * DAY, jump=1, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=10,
+        dt=L // 10, jump=1, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=10,
     ),
     dict(
         name="caps",
@@ -292,7 +291,7 @@ PROFILES = [
         validators=[3, 4],
         amounts="caps",
         weights=_w(deposit=24, write_down_reserve=3, write_up_reserve=4, refund_redeem=6),
-        dt=4 * DAY, jump=1, late=5, bad_attest=1, bad_id=2, regress=1, full_exit=10,
+        dt=2 * L // 15, jump=1, late=5, bad_attest=1, bad_id=2, regress=1, full_exit=10,
         prelude="caps",
     ),
     dict(
@@ -301,7 +300,7 @@ PROFILES = [
         validators=[3, 4, 7],
         amounts="normal",
         weights=_w(write_down_reserve=8, write_up_reserve=8, refund_redeem=6),
-        dt=3 * DAY, jump=1, late=10, bad_attest=2, bad_id=3, regress=1, full_exit=10,
+        dt=L // 10, jump=1, late=10, bad_attest=2, bad_id=3, regress=1, full_exit=10,
     ),
     dict(
         name="empty_pool",
@@ -309,7 +308,7 @@ PROFILES = [
         validators=[3, 4, 7],
         amounts="normal",
         weights=_w(stake=10, request_unstake=16, claim_unstake=10),
-        dt=4 * DAY, jump=1, late=5, bad_attest=1, bad_id=2, regress=1, full_exit=60,
+        dt=2 * L // 15, jump=1, late=5, bad_attest=1, bad_id=2, regress=1, full_exit=60,
     ),
     dict(
         name="no_validators",
@@ -317,7 +316,7 @@ PROFILES = [
         validators=[0, 3, 4],
         amounts="normal",
         weights=_w(set_validators=2),
-        dt=3 * DAY, jump=1, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=15,
+        dt=L // 10, jump=1, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=15,
         dissolve=True,  # la fédération se dissout (set_validators([])) en cours de séquence
     ),
     dict(
@@ -326,7 +325,7 @@ PROFILES = [
         validators=[2, 4, 5],
         amounts="normal",
         weights=_w(),
-        dt=6 * DAY, jump=12, late=45, bad_attest=1, bad_id=2, regress=2, full_exit=15,
+        dt=L // 5, jump=12, late=45, bad_attest=1, bad_id=2, regress=2, full_exit=15,
     ),
     dict(
         name="fees_max",
@@ -334,7 +333,7 @@ PROFILES = [
         validators=[1, 2, 3, 7, 16],
         amounts="normal",
         weights=_w(set_validators=4, claim_validator=7),
-        dt=3 * DAY, jump=1, late=5, bad_attest=3, bad_id=3, regress=1, full_exit=15,
+        dt=L // 10, jump=1, late=5, bad_attest=3, bad_id=3, regress=1, full_exit=15,
     ),
     dict(
         name="chaos",
@@ -342,7 +341,7 @@ PROFILES = [
         validators=[1, 4, 6, 16],
         amounts="mixed",
         weights=_w(set_validators=3, advance_epoch=5, accrue=6, write_down_reserve=2, write_up_reserve=2),
-        dt=5 * DAY, jump=5, late=25, bad_attest=15, bad_id=15, regress=8, full_exit=25,
+        dt=L // 6, jump=5, late=25, bad_attest=15, bad_id=15, regress=8, full_exit=25,
     ),
 ]
 
@@ -654,7 +653,7 @@ def stats_of(sequences: list[dict]) -> dict:
 
 CONSTANT_NAMES = (
     "RATE_DEN",
-    "MONTHLY_RATE_NUM",
+    "EPOCH_RATE_NUM",
     "EPOCH_SECONDS",
     "VALIDATOR_SHARE_BPS",
     "BPS_DEN",

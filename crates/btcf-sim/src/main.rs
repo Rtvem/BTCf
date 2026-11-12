@@ -37,7 +37,7 @@ fn run() -> Result<(), String> {
     print!("{}", report.summary());
     if let Some(path) = csv {
         std::fs::write(&path, report.to_csv()).map_err(|e| format!("cannot write {path}: {e}"))?;
-        println!("\nMonthly series written to {path}");
+        println!("\nDaily series written to {path}");
     }
     Ok(())
 }

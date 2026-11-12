@@ -7,7 +7,7 @@
 //!
 //! Each step:
 //! 1. as a candidate: checks the latest block during months 6 to 12 of its probation, then gives
-//!    its Bitcoin key once it may vote (`Check`, `DeclareSigner`); closes the monthly epoch when due;
+//!    its Bitcoin key once it may vote (`Check`, `DeclareSigner`);
 //! 2. watches the reserve address (and, during a rotation, the new one). A mint is a Bitcoin
 //!    transaction that pays that address (the collateral) and carries the sender's existing account
 //!    in an `OP_RETURN` output;
@@ -181,7 +181,6 @@ pub struct Bridge {
     reserve_seen: Option<(u64, u64, Option<String>)>,
     last_check: Option<i64>,
     declared: bool,
-    last_epoch_try: Option<(u64, i64)>,
     pub log: Vec<String>,
 }
 
@@ -519,7 +518,6 @@ impl Bridge {
             reserve_seen: None,
             last_check: None,
             declared: false,
-            last_epoch_try: None,
             log: Vec::new(),
         })
     }
@@ -564,23 +562,13 @@ impl Bridge {
         }
     }
 
-    /// What no one else does for this validator: its probation, and closing the monthly epoch.
+    /// What no one else does for this validator: its probation. (Daily epochs close by themselves,
+    /// at the first block after their end.)
     fn duties(&mut self) -> Result<()> {
         let s = self.shared.clone();
         let me = s.validator.pubkey();
         let ledger = s.own_node().call("btcf_getLedger", json!([]))?;
         let now = ledger["asOf"].as_i64().unwrap_or(0);
-        // The epoch is over: every operation waits for `AdvanceEpoch`. Anyone may send it; it is free.
-        let epoch = ledger["epoch"].as_u64().unwrap_or(0);
-        if now >= ledger["epochEndTs"].as_i64().unwrap_or(i64::MAX)
-            && self.last_epoch_try.is_none_or(|(e, t)| e != epoch || now - t >= 10)
-        {
-            self.last_epoch_try = Some((epoch, now));
-            match s.submit(ix::advance_epoch()) {
-                Ok(sig) => self.note(format!("closed epoch {epoch}: {sig}")),
-                Err(x) => self.note(format!("epoch {epoch} not closed: {x}")),
-            }
-        }
         let validators = s.own_node().call("btcf_getValidators", json!([]))?;
         let mine = validators.as_array().into_iter().flatten().find(|v| v["pubkey"].as_str() == Some(me.to_string().as_str()));
         let Some(since) = mine.and_then(|v| v["candidateSince"].as_i64()) else { return Ok(()) };

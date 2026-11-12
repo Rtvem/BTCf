@@ -16,7 +16,6 @@
 //!   unstake --key FILE --shares N             sBTCf -> unbonding ticket
 //!   claim --key FILE --ticket ID              ticket -> BTCf, after unbonding
 //!   redeem --key FILE --amount BTCF --address BTCADDR  command + Bitcoin address; normal tx fee only
-//!   advance-epoch --key FILE                  closes the monthly epoch (permissionless, free)
 //!   claim-rewards --key FILE                  validator rewards and fees (free)
 //!   fed-deposit --keys F1,F2,F3 --to PUBKEY --txid HEX --vout N --sats N   (test federation)
 //!   fed-settle --keys F1,F2,F3 --id N --btc-txid HEX
@@ -257,10 +256,6 @@ fn run(args: &Args) -> Result<(), String> {
                 None => hex(&args.need("--script")?)?,
             };
             send(&c, &[ix::request_redeem(&k.pubkey(), parse_amount(&args.need("--amount")?)?, 0, script)], &[&k])
-        }
-        "advance-epoch" => {
-            let k = args.key("--key")?;
-            send(&c, &[ix::advance_epoch()], &[&k])
         }
         "claim-rewards" => {
             let k = args.key("--key")?;

@@ -128,10 +128,6 @@ Commande de rachat. Le message porte l'adresse Bitcoin où la caisse doit envoye
 normal du réseau. Si la majorité des validateurs la voit, ils envoient les BTC.
 `btcf redeem --key alice.json --amount 0.5 --address bcrt1q...`
 
-### `btcf advance-epoch --key FILE`
-Clôt l'époque mensuelle ; opération permissionless et gratuite.
-`btcf advance-epoch --key alice.json`
-
 ### `btcf claim-rewards --key FILE`
 Réclame les récompenses et frais du validateur ; gratuit.
 `btcf claim-rewards --key alice.json`
@@ -215,7 +211,7 @@ Le résultat donne les percentiles p50 et p95 de chaque durée. Avec la finalit�
 
 Les frais réseau valent `feePerSignature × nombre de signatures`, en fsat, et sont payés en BTCf par le premier signataire. Ce premier signataire peut être un sponsor différent du titulaire des fonds (`transfer --sponsor`).
 
-Sont gratuites : les opérations de la fédération (`fed-deposit`, `fed-settle`, `fed-refund`), `advance-epoch` et `claim-rewards`. Les autres opérations paient les frais réseau ; une transaction finalisée mais en échec paie quand même ses frais. `btcf fees` affiche le barème courant.
+Sont gratuites : les opérations de la fédération (`fed-deposit`, `fed-settle`, `fed-refund`) et `claim-rewards`. L'émission journalière n'a besoin d'aucune transaction : le premier bloc de chaque jour la verse. Les autres opérations paient les frais réseau ; une transaction finalisée mais en échec paie quand même ses frais. `btcf fees` affiche le barème courant.
 
 ## Avertissements
 

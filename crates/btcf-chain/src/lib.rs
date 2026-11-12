@@ -15,12 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use btcf_core::quorum::threshold;
-use btcf_core::{EpochReport, Ledger, Params, RedeemReceipt, UnstakeReceipt, EPOCH_SECONDS, MAX_VALIDATORS, UNIT};
+use btcf_core::{EpochReport, Ledger, Params, RedeemReceipt, UnstakeReceipt, MAX_VALIDATORS, UNIT, YEAR_SECONDS};
 
-/// Months, in chain epochs, before a joiner may verify transactions.
-pub const OBSERVE_AFTER: i64 = 6 * EPOCH_SECONDS;
-/// Months from the stake before they may vote on BTC and BTCf sends.
-pub const VOTE_AFTER: i64 = 12 * EPOCH_SECONDS;
+/// Six months (half a Julian year) before a joiner may verify transactions.
+pub const OBSERVE_AFTER: i64 = YEAR_SECONDS / 2;
+/// A year from the stake before they may vote on BTC and BTCf sends.
+pub const VOTE_AFTER: i64 = YEAR_SECONDS;
 /// Samples required so that 95 % is not an empty record.
 pub const MIN_CHECKS: u64 = 20;
 /// Floor of accepted checks over all checks, in percent.

@@ -559,8 +559,14 @@ impl Runtime {
         self.run(ctx, tx, true, true)
     }
 
-    /// What [`Runtime::process`] would return, leaving the state unchanged (preflight).
+    /// What [`Runtime::process`] would return in block `ctx`, leaving the state unchanged
+    /// (preflight). Across an epoch boundary it runs on a copy that started the block.
     pub fn simulate(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        if self.epoch_due(ctx.timestamp) {
+            let mut next = self.clone();
+            next.begin_block(ctx);
+            return next.run(ctx, tx, false, false);
+        }
         self.run(ctx, tx, false, false)
     }
 
@@ -696,6 +702,42 @@ impl Runtime {
         self.recent = recent;
         self.recent_sigs = recent_sigs;
         self.journal = (mark > 0).then_some(journal);
+    }
+
+    /// Starts block `ctx`, before any of its transactions: closes every epoch that ended by its
+    /// timestamp (the daily emission, then the seating of joiners whose probation is over). Every
+    /// node calls it for every block, empty or not, so that no transaction ever meets an epoch
+    /// waiting to be advanced. Returns what it did, as log lines.
+    pub fn begin_block(&mut self, ctx: &BlockContext) -> Vec<String> {
+        let mut logs = Vec::new();
+        while self.epoch_due(ctx.timestamp) {
+            // Cannot fail (the emission is truncated at the cap); if it ever did, the block's
+            // transactions would be refused with `EpochAdvanceRequired`, on every node alike.
+            match self.close_epoch(ctx.timestamp) {
+                Ok(l) => logs.extend(l),
+                Err(_) => break,
+            }
+        }
+        logs
+    }
+
+    fn epoch_due(&self, now: i64) -> bool {
+        self.bank.ledger().epoch_end_ts().is_ok_and(|end| end <= now)
+    }
+
+    fn close_epoch(&mut self, now: i64) -> Result<Vec<String>, btcf_chain::Error> {
+        let o = self.bank.advance_epoch(now)?;
+        let seated = self.bank.seat_ready(now)?;
+        let mut logs = Vec::new();
+        if !seated.is_empty() {
+            logs.push(format!("seated {} validator(s) into the signing set", seated.len()));
+        }
+        self.btc_keys.extend(seated);
+        logs.push(format!(
+            "epoch {} closed: emission {} fsat (validators {}, stakers {})",
+            o.report.epoch, o.report.emission, o.report.validator_minted, o.report.staker_minted
+        ));
+        Ok(logs)
     }
 
     /// Closes block `ctx` whose hash is `block_hash`: it becomes the latest recent blockhash.
@@ -896,17 +938,9 @@ impl Runtime {
                     logs.push(format!("validator {who} stopped; bond unlocked"));
                 }
                 BankInstruction::AdvanceEpoch => {
+                    // Blocks close their due epochs themselves (`begin_block`); kept for compatibility.
                     ix.expect_len(0)?;
-                    let o = self.bank.advance_epoch(now)?;
-                    let seated = self.bank.seat_ready(now)?;
-                    if !seated.is_empty() {
-                        logs.push(format!("seated {} validator(s) into the signing set", seated.len()));
-                    }
-                    self.btc_keys.extend(seated);
-                    logs.push(format!(
-                        "epoch {} closed: emission {} fsat (validators {}, stakers {})",
-                        o.report.epoch, o.report.emission, o.report.validator_minted, o.report.staker_minted
-                    ));
+                    logs.extend(self.close_epoch(now)?);
                 }
                 BankInstruction::WriteDownReserve { sats } => {
                     self.bank.write_down_reserve(*sats, &ix.attesters(0)?)?;

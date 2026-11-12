@@ -3,7 +3,7 @@
 use crate::math::{add, mul_div_ceil, mul_div_floor, sub};
 use crate::{
     Error, Result, BPS_DEN, EPOCH_SECONDS, MAX_FEE_BPS, MAX_RESERVE_SATS, MAX_SUPPLY,
-    MAX_UNBONDING_SECONDS, MAX_VALIDATORS, MIN_SUPPLY, MONTHLY_RATE_NUM, RATE_DEN,
+    MAX_UNBONDING_SECONDS, MAX_VALIDATORS, MIN_SUPPLY, EPOCH_RATE_NUM, RATE_DEN,
     VALIDATOR_SHARE_BPS, VIRTUAL_ASSETS, VIRTUAL_SHARES,
 };
 
@@ -161,7 +161,7 @@ impl Ledger {
     pub fn pending_emission(&self) -> Result<u64> {
         let avg = self.acc_supply_seconds / (EPOCH_SECONDS as u128);
         let avg = u64::try_from(avg).map_err(|_| Error::Overflow)?;
-        mul_div_floor(avg, MONTHLY_RATE_NUM, RATE_DEN)
+        mul_div_floor(avg, EPOCH_RATE_NUM, RATE_DEN)
     }
 
     /// `S_eff`: minted supply plus accrued emission. The only supply used for quotes.

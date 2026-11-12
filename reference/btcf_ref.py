@@ -1,4 +1,4 @@
-"""Modèle de référence Python du moteur monétaire BTCf (docs/SPEC.md v0.3, §3-6).
+"""Modèle de référence Python du moteur monétaire BTCf (docs/SPEC.md v0.4, §3-6).
 
 Écrit indépendamment du moteur Rust (`crates/btcf-core`) pour des tests différentiels.
 Bibliothèque standard uniquement, entiers uniquement (aucun flottant pour la monnaie).
@@ -30,8 +30,8 @@ I64_MAX = 2**63 - 1
 # --- Constantes (SPEC §2) --------------------------------------------------------------------------------------------
 
 RATE_DEN = 10**18
-MONTHLY_RATE_NUM = 3_273_739_782_198_863
-EPOCH_SECONDS = 2_629_800
+EPOCH_RATE_NUM = 107_386_225_866_594
+EPOCH_SECONDS = 86_400
 VALIDATOR_SHARE_BPS = 2_500
 BPS_DEN = 10_000
 VIRTUAL_SHARES = 1_000_000
@@ -134,8 +134,8 @@ def quorum(n: int) -> int:
 
 
 def pending_from_acc(acc_supply_seconds: int) -> int:
-    """SPEC §5.1 : pending = floor( floor(acc / L) · MONTHLY_RATE_NUM / RATE_DEN )."""
-    return _mul_div(acc_supply_seconds // EPOCH_SECONDS, MONTHLY_RATE_NUM, RATE_DEN)
+    """SPEC §5.1 : pending = floor( floor(acc / L) · EPOCH_RATE_NUM / RATE_DEN )."""
+    return _mul_div(acc_supply_seconds // EPOCH_SECONDS, EPOCH_RATE_NUM, RATE_DEN)
 
 
 class Config:

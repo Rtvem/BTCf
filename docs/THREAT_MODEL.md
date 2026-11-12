@@ -35,6 +35,10 @@ validateur signe depuis son propre pont.
 - Payer un rachat au-delà de la réserve libre, ou laisser la somme des créances dépasser `R_com`.
 - Compter deux fois les BTCf stakés : ils restent dans `S`, les sBTCf sont un titre sur le pool.
 - Faire échouer un changement d’époque par un débordement : l’émission est tronquée à `MAX_SUPPLY`.
+- Retarder l’émission journalière en n’envoyant pas de transaction : chaque bloc, même vide, clôt d’abord les époques
+  échues. Un producteur peut dater son bloc en arrière (sans recul sous le bloc parent) ou jusqu’à 10 s en avance :
+  il décale la clôture de quelques secondes, ou d’un bloc par producteur complice ; le premier producteur honnête
+  qui suit la fait.
 - Inclure une transaction dont la signature, le compte en lecture seule ou le frais ne sont pas ceux annoncés.
 - Accepter un horodatage de bloc plus de 10 secondes dans le futur, ou qui recule.
 

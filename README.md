@@ -6,7 +6,7 @@ reconstituée. La chaîne n'a pas d'émetteur ni d'opérateur ; elle est tenue p
 
 - **BTCf** : la monnaie de la chaîne. Tous les frais se paient en BTCf.
 - **sBTCf** : les parts de staking (pool BTCf).
-- **Inflation** : la masse de BTCf croît de 4 % par an, émis chaque mois (taux mensuel composé, `1,04^(1/12) − 1`) ;
+- **Inflation** : la masse de BTCf croît de 4 % par an, émis chaque jour (taux journalier composé, `1,04^(1/365,25) − 1`, versé automatiquement par le premier bloc de chaque jour) ;
   ces BTCf nouveaux vont pour 25 % aux validateurs et 75 % aux stakers. Ce n'est pas un rendement de 4 % : les
   stakers se partagent 3 % de la masse, soit un rendement nominal de 3 % / (part stakée) — 4 % si 75 % de la masse est
   stakée, 6 % si 50 % l'est — payé par la dilution des BTCf non stakés.
@@ -44,14 +44,14 @@ btcf redeem --key moi.json --amount 0.2 --address bcrt1q...
 ```
 
 **Sur la chaîne** : `btcf transfer` (avec `--sponsor` pour faire payer le frais par un autre compte), `stake`,
-`unstake`, `claim`, `advance-epoch`, `claim-rewards`. Guide complet : `docs/CLI.md`.
+`unstake`, `claim`, `claim-rewards`. Guide complet : `docs/CLI.md`.
 
 **Validateurs.** Pour entrer, un compte verrouille l'équivalent de 1 BTC en BTCf au taux du moment (`btcf join`) ;
 la mise est rendue s'il s'arrête (`btcf leave`). Six mois sans rôle, puis six mois de vérifications. Après un an, et
 seulement avec au moins 95 % de vérifications justes sur au moins 20, il donne sa clé Bitcoin et entre dans
 l'ensemble qui vote les blocs et les envois. La clé n'est pas demandée avant. Le pont du candidat fait tout cela
 seul (une vérification par heure, puis la clé de son fichier `bitcoin.key`) ; `btcf verify` et
-`btcf declare-signer` restent disponibles à la main. Il ferme aussi chaque époque mensuelle.
+`btcf declare-signer` restent disponibles à la main.
 
 **La caisse suit les validateurs.** Le multisig de la caisse est celui des clés des validateurs actifs, enregistré
 sur la chaîne. Quand un validateur entre ou part, les ponts déplacent toute la réserve vers le nouveau multisig, en

@@ -2,7 +2,7 @@
 //! invariants hold after every one, rejected transactions leave the state untouched, and two
 //! runtimes fed the same blocks reach the same state hash.
 
-use btcf_core::{EPOCH_SECONDS, UNIT};
+use btcf_core::UNIT;
 use btcf_runtime::instruction as ix;
 use btcf_runtime::*;
 use proptest::prelude::*;
@@ -108,6 +108,7 @@ impl Sim {
             timestamp: self.now,
             producer: self.validators[(self.slot % 4) as usize].pubkey(),
         };
+        self.rt.begin_block(&ctx);
         let before = self.rt.clone();
         let included = match self.rt.process(&ctx, &tx) {
             Ok(_) => true,
@@ -205,11 +206,8 @@ impl Sim {
                 let tx = self.signed(&[ix::write_down_reserve(free * permille / 1000, &keys)], &refs);
                 self.submit(tx);
             }
-            Op::Wait { secs } => {
-                // Time never runs past an unadvanced epoch by more than one epoch in this harness.
-                let end = self.rt.bank().ledger().epoch_end_ts().unwrap();
-                self.now = (self.now + secs).min(end + EPOCH_SECONDS / 2);
-            }
+            // The next block closes every epoch that ended meanwhile.
+            Op::Wait { secs } => self.now += secs,
             Op::Forged { user } => {
                 let k = self.users[user].insecure_clone();
                 let other = self.pk((user + 1) % USERS);
@@ -239,6 +237,7 @@ proptest! {
         let genesis_rt = Sim::new().rt;
         let mut replica = genesis_rt;
         for (ctx, txs, hash) in &sim.blocks {
+            replica.begin_block(ctx);
             for tx in txs {
                 replica.process(ctx, tx).expect("an included transaction must replay");
             }

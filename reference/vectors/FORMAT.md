@@ -1,4 +1,4 @@
-# Vecteurs de test BTCf — format `btcf-vectors/2` (SPEC v0.3)
+# Vecteurs de test BTCf — format `btcf-vectors/2` (SPEC v0.4)
 
 Fichiers générés par `reference/gen_vectors.py` (ne pas modifier à la main ; `python gen_vectors.py --check` vérifie
 qu'ils sont à jour). Un fichier par profil : `vectors/<profil>.json`. `MANIFEST.json` donne l'empreinte SHA-256 et les
@@ -12,8 +12,8 @@ Les seules valeurs JSON non-chaînes sont les objets et les tableaux.
 ## Fichier
 
 ```
-{ "format": "btcf-vectors/2", "spec": "0.3", "profile": "<nom>",
-  "constants": { RATE_DEN, MONTHLY_RATE_NUM, EPOCH_SECONDS, VALIDATOR_SHARE_BPS, BPS_DEN, VIRTUAL_SHARES,
+{ "format": "btcf-vectors/2", "spec": "0.4", "profile": "<nom>",
+  "constants": { RATE_DEN, EPOCH_RATE_NUM, EPOCH_SECONDS, VALIDATOR_SHARE_BPS, BPS_DEN, VIRTUAL_SHARES,
                  VIRTUAL_ASSETS, MAX_VALIDATORS, MIN_SUPPLY, MAX_RESERVE_SATS, MAX_SUPPLY },
   "sequences": [ <séquence>, … ] }
 ```

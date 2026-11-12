@@ -28,6 +28,7 @@ fn genesis(keys: &[Keypair]) -> Genesis {
 fn block_for(chain: &Chain, producer: Pubkey, txs: Vec<Transaction>) -> Block {
     let ctx = BlockContext { slot: 1, timestamp: T, producer };
     let mut rt = chain.runtime().clone();
+    rt.begin_block(&ctx);
     for tx in &txs {
         rt.process_verified(&ctx, tx).unwrap();
     }

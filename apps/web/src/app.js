@@ -226,7 +226,7 @@ async function readNode() {
       ['Récompenses de staking en cours d’acquisition', btcf(ledger.unvestedRewards)],
       ['En sortie de staking', btcf(ledger.unbondingTotal)],
       ['Récompenses de validateurs non retirées', btcf(ledger.validatorUnclaimed)],
-      ['Époque', `${ledger.epoch}, se termine le ${when(ledger.epochEndTs)}`],
+      ['Époque (un jour)', `${ledger.epoch}, émission versée le ${when(ledger.epochEndTs)}`],
       ['Inflation', `${ledger.annualRate} par an : validateurs ${ledger.validatorShare}, stakers ${ledger.stakerShare}`],
       ['Adresse de la caisse', reserve.address ?? 'pont Bitcoin non configuré sur ce nœud'],
       ['Réseau Bitcoin', reserve.network ?? '—'],
@@ -246,7 +246,7 @@ async function readNode() {
     ]);
     list($('redeems'), redeems.map((r) => `n° ${r.id} · ${sats(r.payoutSats)} · ${r.owner}`), 'Aucun rachat en attente de paiement Bitcoin.');
     list($('validators'), validators.map((v) => {
-      if (v.active) return `${v.pubkey} · actif · ${v.points} points ce mois · ${btcf(v.unclaimed)} à retirer`;
+      if (v.active) return `${v.pubkey} · actif · ${v.points} points aujourd’hui · ${btcf(v.unclaimed)} à retirer`;
       if (v.candidateSince != null) return `${v.pubkey} · candidat depuis le ${when(v.candidateSince)} · ${v.checks} vérifications`;
       return `${v.pubkey} · sorti · ${btcf(v.unclaimed)} à retirer`;
     }), 'Aucun validateur.');
@@ -273,7 +273,7 @@ async function refreshAccount(fee, reserve, validators) {
       ? `${btcf(ix.actionFee(fee.feePerSignature, 'transfer', true))} (ed25519 et ML-DSA)`
       : btcf(ix.actionFee(fee.feePerSignature, 'transfer', false))],
     ['Frais d’une mise', `${btcf(ix.actionFee(fee.feePerSignature, 'stake', me.protected))} (ed25519 et ML-DSA), en plus de la mise`],
-    ['Sans frais réseau', 'clôture d’époque et retrait des récompenses de validateur'],
+    ['Sans frais réseau', 'retrait des récompenses de validateur'],
     ...(mine && mine.unclaimed ? [['Récompenses de validateur', btcf(mine.unclaimed)]] : []),
   ]);
   if (!mine) $('candidacy').textContent = 'Vous n’êtes ni candidat ni validateur.';
@@ -376,7 +376,6 @@ action('redeem', 'Conversion en BTC', (d) => {
 action('stake', 'Stake', (d) => [ix.stake(me.publicKey, parseAmount(field(d, 'amount')))]);
 action('unstake', 'Sortie du staking', (d) => [ix.requestUnstake(me.publicKey, integer(field(d, 'shares')))]);
 action('claim', 'Récupération du ticket', (d) => [ix.claimUnstake(me.publicKey, integer(field(d, 'ticket')))]);
-action('epoch', 'Clôture d’époque', () => [ix.advanceEpoch()]);
 action('rewards', 'Retrait des récompenses', () => [ix.claimValidatorRewards(me.publicKey)]);
 action('validator', 'Clé du multisig', (d) => [ix.declareSigner(me.publicKey, hexDecode(field(d, 'btckey')))]);
 $('join').addEventListener('click', () => run('Mise de validateur', () => [ix.join(me.publicKey)]));

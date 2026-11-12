@@ -1,12 +1,16 @@
-//! Deterministic tests of the monetary rule: 4 % a year, 25/75 split, staking yields, and the
-//! economic attacks the design is meant to resist.
+//! Deterministic tests of the monetary rule: 4 % a year minted daily, 25/75 split, staking yields,
+//! and the economic attacks the design is meant to resist.
 
 use btcf_core::{
-    Error, Ledger, Params, EPOCH_SECONDS, MAX_RESERVE_SATS, MAX_SUPPLY, MIN_SUPPLY, MONTHLY_RATE_NUM,
-    RATE_DEN, UNIT, VIRTUAL_SHARES,
+    Error, Ledger, Params, EPOCH_RATE_NUM, EPOCH_SECONDS, MAX_RESERVE_SATS, MAX_SUPPLY, MIN_SUPPLY,
+    RATE_DEN, UNIT, VIRTUAL_SHARES, YEAR_SECONDS,
 };
 
 const GENESIS: i64 = 1_800_000_000;
+/// Four Julian years of daily epochs: 1.04^4 exactly, without a fraction of an epoch.
+const FOUR_YEARS: u64 = 1_461;
+/// 1.04^4 = 116_985_856 / 100_000_000.
+const GROWTH_4Y: (u128, u128) = (116_985_856, 100_000_000);
 
 fn no_fees() -> Params {
     Params { mint_fee_bps: 0, redeem_fee_bps: 0, ..Params::default() }
@@ -43,11 +47,11 @@ fn big_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
-fn big_pow12(x: u64) -> Vec<u64> {
+fn big_pow(x: u64, n: u32) -> Vec<u64> {
     const BASE: u64 = 1_000_000_000;
     let base = vec![x % BASE, x / BASE % BASE, x / BASE / BASE];
     let mut acc = vec![1u64];
-    for _ in 0..12 {
+    for _ in 0..n {
         acc = big_mul(&acc, &base);
     }
     acc
@@ -58,18 +62,16 @@ fn big_cmp(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
 }
 
 #[test]
-fn monthly_rate_is_the_exact_floor() {
-    // (1 + NUM/DEN)^12 <= 1.04 < (1 + (NUM+1)/DEN)^12, in exact integer arithmetic:
-    // (DEN + NUM)^12 <= 104 * 10^214 < (DEN + NUM + 1)^12   (DEN^12 = 10^216).
-    // 104 * 10^214 = 1_040_000_000 * (10^9)^23, i.e. limbs [0; 23], 40_000_000, 1.
-    let mut target = vec![0u64; 23];
-    target.push(40_000_000);
-    target.push(1);
-
-    let low = big_pow12(RATE_DEN + MONTHLY_RATE_NUM);
-    let high = big_pow12(RATE_DEN + MONTHLY_RATE_NUM + 1);
-    assert_ne!(big_cmp(&low, &target), core::cmp::Ordering::Greater, "rate too high");
-    assert_eq!(big_cmp(&high, &target), core::cmp::Ordering::Greater, "rate not the floor");
+fn daily_rate_is_the_exact_floor() {
+    // A Julian year is 365.25 = 1461/4 epochs: (1 + NUM/DEN)^1461 <= 1.04^4 < (1 + (NUM+1)/DEN)^1461,
+    // in exact integer arithmetic: (DEN + NUM)^1461 * 10^8 <= 116_985_856 * 10^26298 (DEN^1461).
+    // 10^26298 = (10^9)^2922: limbs [0; 2922], then 116_985_856.
+    let mut target = vec![0u64; 2922];
+    target.push(116_985_856);
+    let scaled = |n: u64| big_mul(&big_pow(RATE_DEN + n, 1461), &[100_000_000]);
+    assert_ne!(big_cmp(&scaled(EPOCH_RATE_NUM), &target), core::cmp::Ordering::Greater, "rate too high");
+    assert_eq!(big_cmp(&scaled(EPOCH_RATE_NUM + 1), &target), core::cmp::Ordering::Greater, "rate not the floor");
+    assert_eq!(YEAR_SECONDS * 4, EPOCH_SECONDS * FOUR_YEARS as i64);
 }
 
 // ------------------------------------------------------------------ emission
@@ -91,29 +93,38 @@ fn genesis_parity() {
     assert_eq!(l.coverage().unwrap(), (UNIT, UNIT));
 }
 
+/// Advances `n` epochs with the given validator points; returns (validators, stakers) minted.
+fn run_epochs(l: &mut Ledger, n: u64, points: &[u64]) -> (u128, u128) {
+    let (mut validators, mut stakers) = (0u128, 0u128);
+    for _ in 0..n {
+        let r = l.advance_epoch(end(l), points).unwrap();
+        validators += r.validator_minted as u128;
+        stakers += r.staker_minted as u128;
+    }
+    (validators, stakers)
+}
+
 #[test]
-fn twelve_epochs_make_four_percent() {
+fn four_years_of_daily_epochs_make_four_percent_a_year() {
     for s0 in [UNIT, 1_000 * UNIT, 21_000_000 * UNIT] {
         let mut l = setup(s0, s0 / 2);
-        let (mut validators, mut stakers) = (0u128, 0u128);
-        for _ in 0..12 {
-            let r = l.advance_epoch(end(&l), &[5, 3, 0]).unwrap();
-            assert_eq!(r.validator_emission, r.emission / 4);
-            // The validator without points earns nothing; the others share 5:3.
-            assert_eq!(r.payouts[2], 0);
-            assert_eq!(r.payouts[0], (r.validator_emission as u128 * 5 / 8) as u64);
-            validators += r.validator_minted as u128;
-            stakers += r.staker_minted as u128;
-        }
-        let exact = s0 as u128 * 104 / 100;
+        let r = l.advance_epoch(end(&l), &[5, 3, 0]).unwrap();
+        assert_eq!(r.validator_emission, r.emission / 4);
+        // The validator without points earns nothing; the others share 5:3.
+        assert_eq!(r.payouts[2], 0);
+        assert_eq!(r.payouts[0], (r.validator_emission as u128 * 5 / 8) as u64);
+        let (validators, stakers) = run_epochs(&mut l, FOUR_YEARS - 1, &[5, 3, 0]);
+        let (validators, stakers) = (validators + r.validator_minted as u128, stakers + r.staker_minted as u128);
+        let exact = s0 as u128 * GROWTH_4Y.0 / GROWTH_4Y.1;
         let got = l.supply as u128;
-        // Never more than 4 %, and short by integer dust only.
+        // Never more than 4 % a year, and short by integer dust only (a few fsat an epoch: the
+        // emission floor and the validators' rounding, which is not minted).
         assert!(got <= exact, "{got} > {exact}");
-        assert!(exact - got <= 64, "{exact} - {got}");
+        assert!(exact - got <= 4 * FOUR_YEARS as u128 + 8, "{exact} - {got}");
         assert_eq!(got, s0 as u128 + validators + stakers);
-        // 25 % / 75 %, within the same dust.
+        // 25 % / 75 %, within the same dust (floor of a quarter, then of each payout).
         let emitted = validators + stakers;
-        assert!(validators * 4 <= emitted && emitted - validators * 4 <= 128);
+        assert!(validators * 4 <= emitted && emitted - validators * 4 <= 12 * FOUR_YEARS as u128);
         l.check_invariants().unwrap();
     }
 }
@@ -130,7 +141,7 @@ fn emission_is_time_weighted() {
     let e = l.advance_epoch(end(&l), &[1]).unwrap().emission;
     // Average supply = 1000 + minted/2.
     let avg = 1_000 * UNIT + minted / 2;
-    let expected = (avg as u128 * MONTHLY_RATE_NUM as u128 / RATE_DEN as u128) as u64;
+    let expected = (avg as u128 * EPOCH_RATE_NUM as u128 / RATE_DEN as u128) as u64;
     assert!(e.abs_diff(expected) <= 1, "{e} vs {expected}");
     assert!(e > e_full && e < 2 * e_full);
 }
@@ -201,8 +212,9 @@ fn caps_keep_the_epoch_transition_alive() {
     assert_eq!(l.deposit(GENESIS, 200), Err(Error::SupplyCapExceeded));
     l.stake(GENESIS, l.supply / 2, 0).unwrap();
 
-    // The emission is truncated at the cap; the transition never fails.
-    for _ in 0..60 {
+    // The emission is truncated at the cap; the transition never fails (from 90 % of the cap,
+    // about 980 daily epochs).
+    for _ in 0..1_100 {
         let r = l.advance_epoch(end(&l), &[1]).unwrap();
         assert_eq!(r.validator_minted + r.staker_minted, r.emission);
         l.check_invariants().unwrap();
@@ -240,20 +252,23 @@ fn a_supply_past_64_bits_with_accrual_is_a_cap_breach_not_an_overflow() {
 
 #[test]
 fn staker_yield_is_three_percent_over_the_staked_share() {
-    // (staked share in %, expected nominal yearly yield in basis points of the initial stake)
-    for (sigma, expected_bps) in [(25u64, 1_200u64), (50, 600), (75, 400), (100, 300)] {
+    // Stakers receive 75 % of the emission: over four years, 0.75 * (1.04^4 - 1) of the initial
+    // supply, i.e. 3 % a year (before compounding) divided by the staked share sigma.
+    for sigma in [25u128, 50, 75, 100] {
         let s0 = 100_000 * UNIT;
-        let staked = s0 / 100 * sigma;
+        let staked = (s0 as u128 / 100 * sigma) as u64;
         let mut l = setup(s0, staked);
-        let mut rewards = 0u64;
-        for _ in 0..12 {
-            rewards += l.advance_epoch(end(&l), &[1]).unwrap().staker_minted;
-        }
+        let (_, rewards) = run_epochs(&mut l, FOUR_YEARS, &[1]);
         // Internal accounting: the pool owns exactly the principal plus the rewards.
-        assert_eq!(l.pool_assets + l.unvested_rewards, staked + rewards);
-        let bps_x1000 = rewards as u128 * 10_000_000 / staked as u128;
-        let want = expected_bps as u128 * 1_000;
-        assert!(bps_x1000 <= want && want - bps_x1000 <= 1, "sigma {sigma}: {bps_x1000} vs {want}");
+        assert_eq!((l.pool_assets + l.unvested_rewards) as u128, staked as u128 + rewards);
+        // rewards / staked against 3/4 * (GROWTH - 1) * 100 / sigma, cross-multiplied.
+        let lhs = rewards * GROWTH_4Y.1 * 4 * sigma;
+        let rhs = 3 * (GROWTH_4Y.0 - GROWTH_4Y.1) * 100 * staked as u128;
+        assert!(lhs <= rhs && rhs - lhs <= rhs / 1_000_000, "sigma {sigma}: {lhs} vs {rhs}");
+        // At 75 % staked the yield is 4 % a year: exactly what the dilution takes from everyone.
+        if sigma == 75 {
+            assert!(rewards * 100 / staked as u128 == 16, "{rewards}");
+        }
     }
 }
 
@@ -294,7 +309,7 @@ fn rewards_vest_linearly_over_the_next_epoch() {
 
 #[test]
 fn no_ex_date_arbitrage_on_conversion() {
-    // Redeeming just before the monthly mint and depositing again just after gains nothing:
+    // Redeeming just before the daily mint and depositing again just after gains nothing:
     // the accrued emission is already in the price.
     let s0 = 1_000 * UNIT;
     let mut l = setup(s0, s0 / 2);
@@ -307,7 +322,7 @@ fn no_ex_date_arbitrage_on_conversion() {
     let after = l.coverage().unwrap();
     let back = l.deposit(l.epoch_start_ts, sats).unwrap().minted;
     // The only difference is the one second of dilution spent outside BTCf (r / L = 1.2e-9);
-    // a discrete monthly mint would have given 0.33 % here.
+    // a discrete daily mint would have given 0.011 % here.
     assert!(back + 2 >= user && back <= user + user / 100_000_000, "{back} vs {user}");
     // Coverage is continuous across the boundary.
     let lhs = before.0 as u128 * after.1 as u128;
@@ -319,13 +334,12 @@ fn no_ex_date_arbitrage_on_conversion() {
 fn holding_liquid_btcf_dilutes_at_the_emission_rate() {
     let s0 = 1_000 * UNIT;
     let mut l = setup(s0, s0 / 2);
-    for _ in 0..12 {
-        l.advance_epoch(end(&l), &[1]).unwrap();
-    }
-    // 1 BTCf is now worth 1/1.04 BTC.
+    run_epochs(&mut l, FOUR_YEARS, &[1]);
+    // After four years 1 BTCf is worth 1/1.04^4 BTC.
     let (r, s) = l.coverage().unwrap();
     let sats_per_btcf = (UNIT as u128 * r as u128 / s as u128) as u64;
-    assert!(sats_per_btcf.abs_diff(96_153_846) <= 2, "{sats_per_btcf}");
+    let want = (UNIT as u128 * GROWTH_4Y.1 / GROWTH_4Y.0) as u64;
+    assert!(sats_per_btcf.abs_diff(want) <= 2, "{sats_per_btcf} vs {want}");
 }
 
 #[test]
@@ -350,10 +364,9 @@ fn first_staker_cannot_steal_from_the_next_one() {
     let s0 = 100_000 * UNIT;
     let mut l = setup(s0, 0);
     let attacker_shares = l.stake(GENESIS, l.params.min_stake, 0).unwrap();
-    l.advance_epoch(end(&l), &[1]).unwrap();
-    l.advance_epoch(end(&l), &[1]).unwrap();
+    // About a month of daily emissions vested into a pool holding 0.00001 BTCf.
+    run_epochs(&mut l, 31, &[1]);
     let now = l.epoch_start_ts;
-    // The whole first staker emission vested into a pool holding 0.00001 BTCf.
     let (assets, shares) = l.share_price().unwrap();
     let price = assets / shares;
     assert!(price > 10_000 && price < 100_000, "{price}");

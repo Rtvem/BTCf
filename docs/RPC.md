@@ -83,4 +83,4 @@ min_shares_out }` `[owner]`, `5 RequestUnstake { shares, min_assets_out }` `[own
 
 Frais réseau : `feePerSignature × nombre de signatures`, en fsat, payés par le premier signataire (qui peut être un
 sponsor différent du titulaire des fonds). Les opérations de la fédération, `ClaimValidatorRewards` et `AdvanceEpoch`
-sont gratuites.
+sont gratuites. `AdvanceEpoch` est conservée pour compatibilité : chaque bloc clôt lui-même les époques échues.

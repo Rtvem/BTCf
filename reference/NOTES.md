@@ -1,7 +1,7 @@
 # Notes d'implémentation du modèle de référence (`btcf_ref.py`)
 
 Ce fichier documente des **choix déjà présents dans le code** (`btcf_ref.py`, `gen_vectors.py`, `vectors/FORMAT.md`)
-que `docs/SPEC.md` v0.3 ne nomme pas ou ne fixe pas. Il n'introduit aucune règle nouvelle.
+que `docs/SPEC.md` v0.4 ne nomme pas ou ne fixe pas. Il n'introduit aucune règle nouvelle.
 
 ## 1. `InsufficientReserve`
 

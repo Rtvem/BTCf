@@ -1,5 +1,6 @@
 //! Runtime behaviour with real signed Solana transactions.
 
+use btcf_chain::{OBSERVE_AFTER, VOTE_AFTER};
 use btcf_core::{EPOCH_SECONDS, UNIT};
 use btcf_runtime::instruction::{self as ix, BANK_PROGRAM};
 use btcf_runtime::*;
@@ -13,6 +14,8 @@ struct Chain {
     slot: u64,
     now: i64,
     deposits: u32,
+    /// What the last block did on opening (the epochs it closed).
+    opened: Vec<String>,
 }
 
 impl Chain {
@@ -39,17 +42,17 @@ impl Chain {
             pq_keys: Vec::new(),
             bitcoin_keys,
         };
-        Self { rt: Runtime::new(&genesis).unwrap(), validators, slot: 0, now: T0, deposits: 0 }
+        Self { rt: Runtime::new(&genesis).unwrap(), validators, slot: 0, now: T0, deposits: 0, opened: Vec::new() }
     }
 
-    /// Moves the clock to `t`, closing every epoch that ends on the way (as the bridges do).
+    /// Moves the clock to `t` and produces an empty block there, which closes every epoch that
+    /// ended on the way.
     fn advance_to(&mut self, t: i64) {
         self.now = t;
-        let anyone = self.validators[0].insecure_clone();
-        while self.rt.bank().ledger().epoch_end_ts().unwrap() <= self.now {
-            let tx = self.tx(&[ix::advance_epoch()], &[&anyone]);
-            assert_eq!(self.run(&tx).unwrap().status, Ok(()));
-        }
+        let ctx = self.ctx();
+        self.opened = self.rt.begin_block(&ctx);
+        self.seal(ctx);
+        assert!(self.rt.bank().ledger().epoch_end_ts().unwrap() > self.now);
     }
 
     fn ctx(&self) -> BlockContext {
@@ -64,6 +67,7 @@ impl Chain {
     /// Processes `tx` in its own block, then seals the block.
     fn run(&mut self, tx: &Transaction) -> Result<Receipt, TxError> {
         let ctx = self.ctx();
+        self.opened = self.rt.begin_block(&ctx);
         let r = self.rt.process(&ctx, tx);
         self.rt.check_invariants().unwrap();
         self.seal(ctx);
@@ -291,17 +295,15 @@ fn end_to_end_deposit_transfer_stake_emission_unstake_redeem() {
     let shares = c.rt.account(&alice.pubkey()).sbtcf;
     assert_eq!(shares, 5 * UNIT);
 
-    // A month later the epoch must be advanced before anything that touches the state.
-    c.now = T0 + EPOCH_SECONDS;
-    let tx = c.tx(&[ix::transfer(&bob.pubkey(), &alice.pubkey(), 1)], &[&bob]);
-    assert_eq!(c.run(&tx).unwrap().status, Ok(()), "plain transfers do not depend on the epoch");
-    let tx = c.tx(&[ix::stake(&bob.pubkey(), UNIT, 0)], &[&bob]);
-    assert_eq!(c.run(&tx).unwrap().status, Err(TxError::Bank("EpochAdvanceRequired".into())));
+    // A day later the first block closes the epoch by itself: nobody has to ask for the emission.
     let tx = c.tx(&[ix::advance_epoch()], &[&bob]);
-    let r = c.run(&tx).unwrap();
-    assert_eq!(r.fee, 0);
-    assert!(r.logs[0].starts_with("epoch 0 closed"), "{:?}", r.logs);
+    assert_eq!(c.run(&tx).unwrap_err(), TxError::Bank("EpochNotOver".into()), "free, so dropped when it fails");
+    c.now = T0 + EPOCH_SECONDS;
+    let tx = c.tx(&[ix::stake(&bob.pubkey(), UNIT, 0)], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.opened.iter().any(|l| l.starts_with("epoch 0 closed")), "{:?}", c.opened);
     let ledger = *c.rt.bank().ledger();
+    assert_eq!(ledger.epoch, 1);
     assert!(ledger.validator_unclaimed > 0 && ledger.unvested_rewards > 0);
 
     // Rewards vest over the next epoch; then Alice leaves with more than she staked.
@@ -314,7 +316,6 @@ fn end_to_end_deposit_transfer_stake_emission_unstake_redeem() {
     let tx = c.tx(&[ix::claim_unstake(&bob.pubkey(), ticket)], &[&bob]);
     assert_eq!(c.run(&tx).unwrap().status, Err(TxError::NotOwner));
     c.now += 7 * 86_400;
-    c.now = c.now.min(T0 + 2 * EPOCH_SECONDS + EPOCH_SECONDS - 1);
     let before = c.rt.account(&alice.pubkey()).btcf;
     let tx = c.tx(&[ix::claim_unstake(&alice.pubkey(), ticket)], &[&alice]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
@@ -326,11 +327,7 @@ fn end_to_end_deposit_transfer_stake_emission_unstake_redeem() {
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     assert!(c.rt.account(&v0.pubkey()).btcf > 0);
 
-    // Bob redeems in the next epoch (which first has to be advanced); the federation settles on Bitcoin.
-    let tx = c.tx(&[ix::request_redeem(&bob.pubkey(), UNIT, 0, vec![0x51])], &[&bob]);
-    assert_eq!(c.run(&tx).unwrap().status, Err(TxError::Bank("EpochAdvanceRequired".into())));
-    let tx = c.tx(&[ix::advance_epoch()], &[&bob]);
-    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    // Bob redeems; the federation settles on Bitcoin.
     let script = vec![0x00, 0x14, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
     let tx = c.tx(&[ix::request_redeem(&bob.pubkey(), UNIT, 0, script.clone())], &[&bob]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
@@ -489,15 +486,15 @@ fn a_seated_candidate_brings_its_bitcoin_key_into_the_reserve_multisig() {
     let pq = c.protect(&alice, 61);
     let tx = c.pq_tx(&[ix::join(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
-    // Months 6 to 12: twenty correct checks of the latest block.
-    c.advance_to(T0 + 6 * EPOCH_SECONDS + 10);
+    // From six months to a year: twenty correct checks of the latest block.
+    c.advance_to(T0 + OBSERVE_AFTER + 10);
     for _ in 0..20 {
         let tip = c.rt.latest_blockhash().to_bytes();
         let tx = c.pq_tx(&[ix::check(&alice.pubkey(), tip)], &[&alice], &[(&alice, &pq)]);
         assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     }
     // After a year: the Bitcoin key is accepted, and the next epoch change seats the candidate.
-    c.advance_to(T0 + 12 * EPOCH_SECONDS + 10);
+    c.advance_to(T0 + VOTE_AFTER + 10);
     let tx = c.pq_tx(&[ix::declare_signer(&alice.pubkey(), btc_key(9))], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     assert!(!c.rt.bank().validators().contains_key(&alice.pubkey()));
@@ -526,7 +523,7 @@ fn a_probation_check_accepts_a_recent_block_and_rejects_a_fake_one() {
     let pq = c.protect(&alice, 41);
     let join = c.pq_tx(&[ix::join(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&join).unwrap().status, Ok(()));
-    c.now = T0 + 6 * EPOCH_SECONDS + 10;
+    c.now = T0 + OBSERVE_AFTER + 10;
     let tip = c.rt.latest_blockhash().to_bytes();
     let good = c.pq_tx(&[ix::check(&alice.pubkey(), tip)], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&good).unwrap().status, Ok(()));

@@ -443,6 +443,7 @@ impl Chain {
         }
         let ctx = BlockContext { slot: h.height, timestamp: h.timestamp, producer: h.producer };
         let mut rt = self.runtime.clone();
+        rt.begin_block(&ctx);
         let mut receipts = Vec::with_capacity(block.txs.len());
         for tx in &block.txs {
             receipts.push(rt.process_verified(&ctx, tx).map_err(|_| "contains a rejected transaction")?);
@@ -525,7 +526,11 @@ impl Chain {
             return;
         }
         let ctx = self.next_context(self.next_producer());
-        let mut rt = (self.mempool.len() <= MAX_BLOCK_TXS).then(|| self.runtime.clone());
+        let mut rt = (self.mempool.len() <= MAX_BLOCK_TXS).then(|| {
+            let mut rt = self.runtime.clone();
+            rt.begin_block(&ctx);
+            rt
+        });
         let mut left = VecDeque::with_capacity(self.mempool.len());
         let mut dropped = Vec::new();
         for tx in std::mem::take(&mut self.mempool) {
@@ -604,6 +609,7 @@ impl App for Chain {
         debug_assert_eq!(height, self.height() + 1);
         let ctx = self.next_context(self.me);
         let mut rt = self.runtime.clone();
+        rt.begin_block(&ctx);
         let mut txs = Vec::new();
         let mut receipts = Vec::new();
         for tx in &self.mempool {

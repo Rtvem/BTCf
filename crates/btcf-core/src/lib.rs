@@ -1,7 +1,7 @@
 //! BTCf monetary engine.
 //!
 //! A deterministic, integer-only state machine implementing `docs/SPEC.md`: Bitcoin reserve
-//! accounting, BTCf supply, time-weighted monthly emission, and the sBTCf staking pool.
+//! accounting, BTCf supply, time-weighted daily emission, and the sBTCf staking pool.
 //!
 //! The engine knows nothing about Solana, Bitcoin transactions or signatures. Callers (the on-chain
 //! program, the simulator, the tests) are responsible for authorisation and for moving the actual
@@ -16,12 +16,14 @@ pub mod quorum;
 
 pub use ledger::{EpochReport, Ledger, MintReceipt, Params, RedeemReceipt, UnstakeReceipt};
 
-/// Fixed-point denominator of the monthly rate.
+/// Fixed-point denominator of the per-epoch rate.
 pub const RATE_DEN: u64 = 1_000_000_000_000_000_000;
-/// `floor(((1.04)^(1/12) - 1) * 10^18)`: twelve compounded epochs give 4 % a year.
-pub const MONTHLY_RATE_NUM: u64 = 3_273_739_782_198_863;
-/// One "month": a twelfth of a Julian year (30.4375 days).
-pub const EPOCH_SECONDS: i64 = 2_629_800;
+/// `floor(((1.04)^(1/365.25) - 1) * 10^18)`: the epochs of a Julian year, compounded, give 4 %.
+pub const EPOCH_RATE_NUM: u64 = 107_386_225_866_594;
+/// One epoch: a day. The emission is minted daily.
+pub const EPOCH_SECONDS: i64 = 86_400;
+/// A Julian year (365.25 days): 4 % of the supply is minted over it.
+pub const YEAR_SECONDS: i64 = 31_557_600;
 /// Validators receive 25 % of every emission, stakers the remaining 75 %.
 pub const VALIDATOR_SHARE_BPS: u64 = 2_500;
 pub const BPS_DEN: u64 = 10_000;

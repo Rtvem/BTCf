@@ -1,5 +1,9 @@
-# BTCf — Spécification monétaire (v0.3)
+# BTCf — Spécification monétaire (v0.4)
 
+> v0.4 (changements par rapport à v0.3) : l'époque dure un **jour** (`EPOCH_SECONDS = 86 400`, taux `EPOCH_RATE_NUM`,
+> 365,25 époques par an julien, §2, §5) au lieu d'un mois ; la chaîne clôt elle-même chaque époque échue au début du
+> premier bloc qui suit sa fin (§5.2) : personne n'a plus à envoyer `AdvanceEpoch`. Le moteur est inchangé.
+>
 > v0.3 (changements par rapport à v0.2) : plafonds `MAX_RESERVE_SATS` et `MAX_SUPPLY` (§2, §4.1, §4.2, §4.4),
 > émission tronquée au plafond de supply (§5.2), invariant I11 (§9). Motif : sans plafond, un dépôt absurde (proche de
 > `u64::MAX`) rendait `S + émission` non représentable et bloquait définitivement le changement d'époque — défaut de
@@ -35,8 +39,8 @@ sont vérifiées (`checked_*`) : un dépassement est une erreur, jamais une tron
 | Nom | Valeur | Sens |
 |---|---|---|
 | `RATE_DEN` | `10^18` | dénominateur de point fixe |
-| `MONTHLY_RATE_NUM` | `3_273_739_782_198_863` | `floor(((1,04)^(1/12) − 1) · 10^18)` |
-| `EPOCH_SECONDS` | `2_629_800` | un « mois » = 1/12 d'année julienne (30,4375 j) |
+| `EPOCH_RATE_NUM` | `107_386_225_866_594` | `floor(((1,04)^(1/365,25) − 1) · 10^18)` |
+| `EPOCH_SECONDS` | `86_400` | un jour ; une année julienne (31 557 600 s) en compte 365,25 |
 | `VALIDATOR_SHARE_BPS` | `2_500` | 25 % de l'émission aux validateurs |
 | `BPS_DEN` | `10_000` | |
 | `VIRTUAL_SHARES` = `VIRTUAL_ASSETS` | `1_000_000` | décalage virtuel du pool (anti-manipulation) |
@@ -56,7 +60,7 @@ Autres paramètres :
 `unbonding_seconds` (défaut 604 800, de 0 à `MAX_UNBONDING_SECONDS`), `btc_confirmations` (défaut 6, hors moteur).
 
 Les époques sont de durée fixe à partir de `genesis_ts` : l'époque `k` couvre `[genesis_ts + k·L, genesis_ts + (k+1)·L)`
-avec `L = EPOCH_SECONDS`. Pas de mois calendaires : la règle est indépendante de tout calendrier.
+avec `L = EPOCH_SECONDS`. Pas de jours calendaires ni de fuseau : la règle est indépendante de tout calendrier.
 
 ## 3. État (`Ledger`)
 
@@ -159,27 +163,33 @@ Tous les arrondis sont en faveur du protocole (des détenteurs restants). Consé
 
 ## 5. Émission
 
-Taux mensuel `r = MONTHLY_RATE_NUM / RATE_DEN ≈ 0,3274 %` ; `(1 + r)^12 = 1,04`.
+Taux journalier `r = EPOCH_RATE_NUM / RATE_DEN ≈ 0,010739 %` ; `(1 + r)^365,25 = 1,04` (exactement, à l'arrondi
+près : `(1 + r)^1461`, soit quatre ans, vaut `1,04^4` à moins de `10^-14` près en relatif ; testé).
 
-### 5.1 Provision continue, émission mensuelle
+### 5.1 Provision continue, émission journalière
 À chaque opération modifiant `S` (et à chaque lecture de cours), avec `t' = min(now, fin_époque)` :
 
 ```
 acc_supply_seconds += S · (t' − last_accrual_ts) ;  last_accrual_ts = t'
-pending = floor( floor(acc_supply_seconds / L) · MONTHLY_RATE_NUM / RATE_DEN )
+pending = floor( floor(acc_supply_seconds / L) · EPOCH_RATE_NUM / RATE_DEN )
 ```
 
 `pending` est l'émission **courue** : `r ×` (supply moyenne pondérée par le temps depuis le début de l'époque, rapportée
 à `L`). À supply constante, elle croît linéairement de 0 à `floor(S · r)`.
 
-Justification : si l'émission n'était reconnue qu'à l'instant du changement d'époque, `P` chuterait de 0,33 % d'un bloc
+Justification : si l'émission n'était reconnue qu'à l'instant du changement d'époque, `P` chuterait de 0,011 % d'un bloc
 à l'autre ; il suffirait de racheter juste avant et de redéposer juste après pour échapper à la dilution (arbitrage de
 « date de détachement »). En cotant sur `S_eff`, `P` est continu dans le temps et cet arbitrage disparaît. L'émission
-reste mensuelle, déterministe et recalculable par quiconque à partir de l'historique de `S`.
+reste journalière, déterministe et recalculable par quiconque à partir de l'historique de `S`.
 
-### 5.2 Changement d'époque (`advance_epoch`, sans permission)
-Exigé dès que `now ≥ fin_époque` ; **toute autre opération est refusée tant que l'époque n'est pas avancée**
+### 5.2 Changement d'époque (`advance_epoch`)
+Moteur : exigé dès que `now ≥ fin_époque` ; **toute autre opération est refusée tant que l'époque n'est pas avancée**
 (`EpochAdvanceRequired`). Une époque par appel (rattrapage séquentiel si plusieurs époques de retard).
+
+Chaîne : chaque bloc commence par clore, dans l'ordre, toutes les époques dont la fin est `≤` son horodatage
+(`Runtime::begin_block`, exécuté par tous les nœuds avant la première transaction ; un bloc vide le fait aussi), puis
+admet les candidats prêts. `EpochAdvanceRequired` n'est donc jamais vu par une transaction. L'instruction
+`AdvanceEpoch` reste acceptée pour compatibilité ; elle échoue (`EpochNotOver`) puisque l'époque est toujours à jour.
 
 ```
 E   = min(pending à fin_époque, MAX_SUPPLY − S)      (tronquée au plafond : ne peut jamais échouer)

@@ -149,7 +149,7 @@ fn check_constants(c: &Value) {
     use btcf_core::*;
     let want = [
         ("RATE_DEN", RATE_DEN as u128),
-        ("MONTHLY_RATE_NUM", MONTHLY_RATE_NUM as u128),
+        ("EPOCH_RATE_NUM", EPOCH_RATE_NUM as u128),
         ("EPOCH_SECONDS", EPOCH_SECONDS as u128),
         ("VALIDATOR_SHARE_BPS", VALIDATOR_SHARE_BPS as u128),
         ("BPS_DEN", BPS_DEN as u128),
@@ -194,7 +194,7 @@ fn rust_matches_the_python_reference_bit_for_bit() {
     for path in files {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["format"], "btcf-vectors/2");
-        assert_eq!(doc["spec"], "0.3");
+        assert_eq!(doc["spec"], "0.4");
         check_constants(&doc["constants"]);
         let profile = doc["profile"].as_str().unwrap().to_string();
         let total = totals.entry(profile.clone()).or_default();
