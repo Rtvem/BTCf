@@ -66,15 +66,19 @@ Syntaxe : `btcf [--url URL] COMMANDE`. L'URL par défaut est `http://127.0.0.1:8
 Les montants BTCf s'écrivent en décimal, avec jusqu'à 8 décimales, et sont convertis exactement en fsat (1 BTCf = 10⁸ fsat). Le RPC expose les montants BTCf en fsat, les montants BTC en sats et les sBTCf en parts.
 
 ### `btcf keygen --out FILE`
-Crée une paire de clés de test (format JSON Solana) ; refuse d'écraser un fichier existant.
+Crée une paire de clés de test (format JSON Solana) et, à côté, une clé ML-DSA-65 indépendante (`alice.pq.json`, la graine de 32 octets) ; refuse d'écraser un fichier existant.
 `btcf keygen --out alice.json`
+
+### `btcf pq-register --key FILE`
+Enregistre la clé ML-DSA-65 du compte (post-quantique). La transaction est signée par la nouvelle clé (preuve de possession). Ensuite, toute transaction du compte exige les deux signatures, ed25519 et ML-DSA. Toutes les commandes ci-dessous ajoutent la signature ML-DSA d'elles-mêmes quand `FILE.pq.json` existe et que la clé est enregistrée (`btcf_getAccount` → `postQuantum`). Chaque signature ML-DSA est payée comme une signature.
+`btcf pq-register --key alice.json`
 
 ### `btcf address --key FILE`
 Affiche la clé publique.
 `btcf address --key alice.json`
 
 ### `btcf join --key FILE`
-Verrouille l'équivalent d'un BTC en BTCf. La clé de signature n'est pas demandée.
+Verrouille l'équivalent d'un BTC en BTCf. La clé de signature Bitcoin n'est pas demandée. Il faut d'abord `pq-register` : un validateur signe des blocs, il doit être résistant au quantique.
 `btcf join --key alice.json`
 
 ### `btcf verify --key FILE`

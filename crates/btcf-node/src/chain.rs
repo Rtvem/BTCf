@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use btcf_runtime::{BlockContext, Genesis, Hash, Pubkey, Receipt, Runtime, Signature, Transaction, TxError};
 
 use crate::consensus::App;
-use crate::types::{Block, BlockHeader, Certificate};
+use crate::types::{Block, BlockHeader, Certificate, PqKeys};
 
 /// Transactions per block, at most.
 pub const MAX_BLOCK_TXS: usize = 2_000;
@@ -84,6 +84,11 @@ pub struct Chain {
     pending: HashMap<Signature, u64>,
     /// Blocks already executed at the next height (proposals), by hash.
     executed: HashMap<Hash, (Runtime, Vec<Receipt>)>,
+    /// Mempool transactions that were already pending when the last block was finalized: they had
+    /// their chance and alone do not justify a new block (see [`Chain::has_new_work`]).
+    stale: HashSet<Signature>,
+    /// The last block was full: what is left in the mempool still needs blocks.
+    last_full: bool,
     me: Pubkey,
     clock: Clock,
     log: Option<File>,
@@ -103,6 +108,8 @@ impl Chain {
             mempool: VecDeque::new(),
             pending: HashMap::new(),
             executed: HashMap::new(),
+            stale: HashSet::new(),
+            last_full: false,
             me,
             clock,
             log: None,
@@ -196,9 +203,22 @@ impl Chain {
         self.mempool.len()
     }
 
+    /// Whether a block is needed: a transaction arrived since the last block, or that block was full.
+    /// A transaction that stayed out of a finalized block (rejected, or the proposer lacked it) waits
+    /// for the next block that something else triggers, so it cannot make empty blocks forever.
+    pub fn has_new_work(&self) -> bool {
+        self.last_full || self.mempool.iter().any(|tx| !self.stale.contains(&tx.signatures[0]))
+    }
+
     /// The validator set for the next block (sorted).
     pub fn validators(&self) -> Vec<Pubkey> {
         self.runtime.bank().validators().keys().copied().collect()
+    }
+
+    /// The ML-DSA keys of that validator set: a validator that has one must sign its votes with it too.
+    pub fn pq_keys(&self) -> PqKeys {
+        let validators = self.runtime.bank().validators();
+        self.runtime.pq_keys().iter().filter(|(k, _)| validators.contains_key(k)).map(|(k, v)| (*k, v.clone())).collect()
     }
 
     pub fn now(&self) -> i64 {
@@ -285,7 +305,7 @@ impl Chain {
     pub fn apply_finalized(&mut self, block: Block, cert: Certificate) -> Result<(), ChainError> {
         let height = self.height() + 1;
         let id = block.hash();
-        if cert.height != height || cert.block != id || !cert.verify(&self.chain_id, &self.validators()) {
+        if cert.height != height || cert.block != id || !cert.verify(&self.chain_id, &self.validators(), &self.pq_keys()) {
             return Err(ChainError::InvalidBlock(height, "invalid commit certificate"));
         }
         let (rt, receipts) = match self.executed.remove(&id) {
@@ -329,6 +349,8 @@ impl Chain {
             }
             keep
         });
+        self.stale = self.mempool.iter().map(|tx| tx.signatures[0]).collect();
+        self.last_full = block.txs.len() >= MAX_BLOCK_TXS;
         self.blocks.push((block, cert));
         Ok(())
     }

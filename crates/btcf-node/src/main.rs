@@ -3,7 +3,7 @@
 //! ```text
 //! btcf-node genesis --validators 4 --out .localnet [--fee 1000]
 //! btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json --p2p 127.0.0.1:9100 \
-//!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 400] [--bridge .localnet/bridge.json]
+//!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 400] [--idle-block-ms 60000] [--bridge .localnet/bridge.json]
 //! ```
 //!
 //! Local test networks only: the genesis is created with freshly generated keys, and the Bitcoin
@@ -17,6 +17,7 @@ use btcf_node::chain::wall_secs;
 use btcf_node::consensus::Timeouts;
 use btcf_node::keyfile;
 use btcf_node::node::{Config, Node};
+use btcf_runtime::pq::PqKeypair;
 use btcf_runtime::{Genesis, GenesisParams, Keypair, Signer};
 
 struct Args(Vec<String>);
@@ -43,14 +44,20 @@ fn genesis(args: &Args) -> Result<(), String> {
     let out = PathBuf::from(args.value("--out").unwrap_or(".localnet".into()));
     let fee: u64 = args.value("--fee").unwrap_or("1000".into()).parse().map_err(|_| "--fee: integer fsat")?;
     let keys: Vec<Keypair> = (0..n).map(|_| Keypair::new()).collect();
-    for (i, k) in keys.iter().enumerate() {
-        keyfile::write(&out.join(format!("v{i}")).join("identity.json"), k)?;
+    // Each validator also gets an independent ML-DSA-65 key (post-quantum), registered at genesis:
+    // its votes, blocks and transactions then need both signatures.
+    let pq: Vec<PqKeypair> = (0..n).map(|_| PqKeypair::generate()).collect();
+    for (i, (k, q)) in keys.iter().zip(&pq).enumerate() {
+        let path = out.join(format!("v{i}")).join("identity.json");
+        keyfile::write(&path, k)?;
+        keyfile::write_pq(&path, q)?;
     }
     let genesis = Genesis {
         genesis_ts: wall_secs(),
         params: GenesisParams::default(),
         validators: keys.iter().map(|k| k.pubkey()).collect(),
         fee_per_signature: fee,
+        pq_keys: keys.iter().zip(&pq).map(|(k, q)| (k.pubkey(), q.public_key().to_vec())).collect(),
     };
     let path = out.join("genesis.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&genesis).unwrap()).map_err(|e| e.to_string())?;
@@ -67,7 +74,7 @@ fn run(args: &Args) -> Result<(), String> {
     let gpath = args.value("--genesis").map(PathBuf::from).unwrap_or_else(|| dir.join("..").join("genesis.json"));
     let genesis: Genesis = serde_json::from_slice(&std::fs::read(&gpath).map_err(|e| format!("{}: {e}", gpath.display()))?)
         .map_err(|e| format!("{}: {e}", gpath.display()))?;
-    let key = keyfile::read(&dir.join("identity.json"))?;
+    let key = keyfile::read_identity(&dir.join("identity.json"))?;
     let p2p: SocketAddr = args.need("--p2p")?.parse().map_err(|_| "--p2p: address")?;
     let peers: Vec<SocketAddr> = args.values("--peer").iter().map(|p| p.parse().map_err(|_| format!("--peer {p}"))).collect::<Result<_, _>>()?;
     let rpc = match args.value("--rpc") {
@@ -75,9 +82,11 @@ fn run(args: &Args) -> Result<(), String> {
         None => None,
     };
     let block_ms: u64 = args.value("--block-ms").unwrap_or("400".into()).parse().map_err(|_| "--block-ms: integer")?;
+    // An idle chain does not grow: an empty block at most every minute (0: a block every --block-ms).
+    let idle: u64 = args.value("--idle-block-ms").unwrap_or("60000".into()).parse().map_err(|_| "--idle-block-ms: integer")?;
     let handle = Node::spawn(Config {
         genesis,
-        key: key.insecure_clone(),
+        key: key.duplicate(),
         data_dir: Some(dir.join("data")),
         p2p: TcpListener::bind(p2p).map_err(|e| format!("--p2p {p2p}: {e}"))?,
         peers,
@@ -85,13 +94,15 @@ fn run(args: &Args) -> Result<(), String> {
         web_dir: args.value("--web").map(PathBuf::from),
         timeouts: Timeouts::default(),
         block_ms,
+        idle_block_ms: (idle > 0).then_some(idle),
         bridge: match args.value("--bridge") {
             Some(p) => Some(btcf_node::bridge::BridgeConfig::load(std::path::Path::new(&p))?),
             None => None,
         },
     })
     .map_err(|e| e.to_string())?;
-    println!("node {} p2p {} rpc {:?}", key.pubkey(), handle.p2p_addr, handle.rpc_addr);
+    let pq = if key.pq.is_some() { "ed25519 + ML-DSA-65" } else { "ed25519" };
+    println!("node {} ({pq}) p2p {} rpc {:?}", key.pubkey(), handle.p2p_addr, handle.rpc_addr);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
     }

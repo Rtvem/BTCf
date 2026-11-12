@@ -20,6 +20,7 @@ use btcf_node::client::RpcClient;
 use btcf_node::consensus::Timeouts;
 use btcf_node::node::{Config, Handle, Node};
 use btcf_runtime::instruction as ix;
+use btcf_runtime::pq::PqKeypair;
 use btcf_runtime::{Genesis, GenesisParams, Keypair, Signer, Transaction};
 use serde_json::{json, Value};
 
@@ -82,17 +83,23 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     let mining = wallet.call("getnewaddress", json!([])).unwrap().as_str().unwrap().to_owned();
     rpc.call("generatetoaddress", json!([101, mining])).unwrap();
 
-    // Federation: 4 validators, identities + Bitcoin keys, bridge.json (3-of-4, 2 confirmations).
+    // Federation: 4 validators, identities (ed25519 + ML-DSA-65, both registered at genesis) +
+    // Bitcoin keys, bridge.json (3-of-4, 2 confirmations). Votes, blocks and the bridges'
+    // attestations all carry both signatures.
     let net = base.join("localnet");
     let keys: Vec<Keypair> = (0..4).map(|_| Keypair::new()).collect();
+    let pq: Vec<PqKeypair> = (0..4).map(|_| PqKeypair::generate()).collect();
     for (i, k) in keys.iter().enumerate() {
-        btcf_node::keyfile::write(&net.join(format!("v{i}/identity.json")), k).unwrap();
+        let path = net.join(format!("v{i}/identity.json"));
+        btcf_node::keyfile::write(&path, k).unwrap();
+        btcf_node::keyfile::write_pq(&path, &pq[i]).unwrap();
     }
     let genesis = Genesis {
         genesis_ts: btcf_node::chain::wall_secs() - 5,
         params: GenesisParams { min_deposit_sats: 10_000, min_redeem_sats: 10_000, ..Default::default() },
         validators: keys.iter().map(|k| k.pubkey()).collect(),
         fee_per_signature: 1_000,
+        pq_keys: keys.iter().zip(&pq).map(|(k, q)| (k.pubkey(), q.public_key().to_vec())).collect(),
     };
     std::fs::write(net.join("genesis.json"), serde_json::to_vec(&genesis).unwrap()).unwrap();
     let cfg: BridgeConfig = btcf_bridge::init(&net, "regtest", 2, 10_000, 1_000).unwrap();
@@ -106,7 +113,7 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
         handles.push(
             Node::spawn(Config {
                 genesis: genesis.clone(),
-                key: keys[i].insecure_clone(),
+                key: btcf_node::keyfile::read_identity(&net.join(format!("v{i}/identity.json"))).unwrap(),
                 data_dir: Some(net.join(format!("v{i}/data"))),
                 p2p: l,
                 peers: addrs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| *a).collect(),
@@ -114,6 +121,8 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
                 web_dir: None,
                 timeouts: Timeouts { propose: (800, 200), prevote: (300, 100), precommit: (300, 100), rebroadcast: 500 },
                 block_ms: 100,
+                // As deployed: blocks only for transactions, an empty one at most every minute.
+                idle_block_ms: Some(60_000),
                 bridge: Some(cfg.clone()),
             })
             .unwrap(),

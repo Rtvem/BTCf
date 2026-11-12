@@ -23,6 +23,7 @@ impl Chain {
             params: GenesisParams::default(),
             validators: validators.iter().map(|k| k.pubkey()).collect(),
             fee_per_signature: 5,
+            pq_keys: Vec::new(),
         };
         Self { rt: Runtime::new(&genesis).unwrap(), validators, slot: 0, now: T0, deposits: 0 }
     }
@@ -51,6 +52,21 @@ impl Chain {
         let mut h = self.rt.state_hash().to_bytes();
         h[0] ^= hash.to_bytes()[0];
         self.rt.seal(&ctx, Hash::new_from_array(h));
+    }
+
+    /// Hybrid transaction: ed25519 by `signers`, ML-DSA by every `(account, key)` of `pq`.
+    fn pq_tx(&self, ixs: &[Instruction], signers: &[&Keypair], pq: &[(&Keypair, &pq::PqKeypair)]) -> Transaction {
+        let pq: Vec<(Pubkey, &pq::PqKeypair)> = pq.iter().map(|(k, q)| (k.pubkey(), *q)).collect();
+        let pq: Vec<(&Pubkey, &pq::PqKeypair)> = pq.iter().map(|(k, q)| (k, *q)).collect();
+        pq::sign_transaction(ixs, signers, &pq, self.rt.latest_blockhash())
+    }
+
+    /// Registers a fresh ML-DSA key for `who` (who pays the fee) and returns it.
+    fn protect(&mut self, who: &Keypair, seed: u8) -> pq::PqKeypair {
+        let key = pq::PqKeypair::from_seed([seed; 32]);
+        let tx = self.pq_tx(&[ix::register_pq_key(&who.pubkey(), key.public_key())], &[who], &[(who, &key)]);
+        assert_eq!(self.run(&tx).unwrap().status, Ok(()));
+        key
     }
 
     /// The first `n` validators (owned copies, so the chain stays mutable while they sign).
@@ -345,16 +361,19 @@ fn a_new_validator_locks_one_btc_and_cannot_give_a_signing_key_yet() {
     let alice = Keypair::new_from_array([40; 32]);
     c.deposit(&alice.pubkey(), 2 * UNIT);
     let tx = c.tx(&[ix::join(&alice.pubkey())], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Err(TxError::MissingPqSignature), "a validator must be quantum-resistant");
+    let pq = c.protect(&alice, 40);
+    let tx = c.pq_tx(&[ix::join(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     assert!(c.rt.bank().candidates().contains_key(&alice.pubkey()));
     assert!(!c.rt.bank().validators().contains_key(&alice.pubkey()));
-    let tx = c.tx(&[ix::declare_signer(&alice.pubkey(), [2u8; 33])], &[&alice]);
+    let tx = c.pq_tx(&[ix::declare_signer(&alice.pubkey(), [2u8; 33])], &[&alice], &[(&alice, &pq)]);
     assert!(c.run(&tx).unwrap().status.is_err());
     let balance = c.rt.account(&alice.pubkey()).btcf;
     let bob = c.validators[0].insecure_clone();
-    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), balance)], &[&alice]);
+    let tx = c.pq_tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), balance)], &[&alice], &[(&alice, &pq)]);
     assert!(c.run(&tx).unwrap().status.is_err(), "the bond stays locked");
-    let tx = c.tx(&[ix::leave(&alice.pubkey())], &[&alice]);
+    let tx = c.pq_tx(&[ix::leave(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     assert!(c.rt.bank().candidates().is_empty());
 }
@@ -365,14 +384,73 @@ fn a_probation_check_accepts_a_recent_block_and_rejects_a_fake_one() {
     let alice = Keypair::new_from_array([41; 32]);
     c.deposit(&alice.pubkey(), 2 * UNIT);
     c.now = T0;
-    let join = c.tx(&[ix::join(&alice.pubkey())], &[&alice]);
+    let pq = c.protect(&alice, 41);
+    let join = c.pq_tx(&[ix::join(&alice.pubkey())], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&join).unwrap().status, Ok(()));
     c.now = T0 + 6 * EPOCH_SECONDS + 10;
     let tip = c.rt.latest_blockhash().to_bytes();
-    let good = c.tx(&[ix::check(&alice.pubkey(), tip)], &[&alice]);
+    let good = c.pq_tx(&[ix::check(&alice.pubkey(), tip)], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&good).unwrap().status, Ok(()));
-    let bad = c.tx(&[ix::check(&alice.pubkey(), [9u8; 32])], &[&alice]);
+    let bad = c.pq_tx(&[ix::check(&alice.pubkey(), [9u8; 32])], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&bad).unwrap().status, Ok(()));
     let score = c.rt.bank().candidates()[&alice.pubkey()];
     assert_eq!((score.hits, score.misses), (1, 1));
+}
+
+#[test]
+fn an_ml_dsa_protected_account_needs_both_signatures() {
+    let mut c = Chain::new(4);
+    let alice = Keypair::new_from_array([50; 32]);
+    let bob = Keypair::new_from_array([51; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    let key = pq::PqKeypair::from_seed([50; 32]);
+
+    // Registering needs a signature by the new key itself (proof of possession).
+    let impostor = pq::PqKeypair::from_seed([99; 32]);
+    let tx = c.pq_tx(&[ix::register_pq_key(&alice.pubkey(), key.public_key())], &[&alice], &[(&alice, &impostor)]);
+    assert_eq!(c.run(&tx).err(), Some(TxError::MissingPqSignature));
+    let tx = c.tx(&[ix::register_pq_key(&alice.pubkey(), key.public_key())], &[&alice]);
+    assert_eq!(c.run(&tx).err(), Some(TxError::MissingPqSignature), "no ML-DSA signature at all");
+    // Any 1952 bytes decode as an ML-DSA-65 key (rho + packed t1); only the length can be wrong.
+    let tx = c.pq_tx(&[ix::register_pq_key(&alice.pubkey(), &key.public_key()[..1000])], &[&alice], &[(&alice, &key)]);
+    assert_eq!(c.run(&tx).err(), Some(TxError::InvalidPqKey));
+    assert!(c.rt.pq_key(&alice.pubkey()).is_none());
+    let before = c.rt.account(&alice.pubkey()).btcf;
+    let tx = c.pq_tx(&[ix::register_pq_key(&alice.pubkey(), key.public_key())], &[&alice], &[(&alice, &key)]);
+    let r = c.run(&tx).unwrap();
+    assert_eq!(r.status, Ok(()));
+    assert_eq!(r.fee, 2 * 5, "one ed25519 and one ML-DSA signature");
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, before - 10);
+    assert_eq!(c.rt.pq_key(&alice.pubkey()), Some(&key.public_key()[..]));
+    assert!(tx.message.serialize().len() > 5_000, "ML-DSA key and signature travel in the transaction");
+
+    // From now on ed25519 alone does not move alice's money, even with a valid ed25519 signature:
+    // the transaction is rejected outright and pays nothing.
+    let plain = c.tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice]);
+    assert_eq!(c.run(&plain).err(), Some(TxError::MissingPqSignature));
+    let wrong = c.pq_tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice], &[(&alice, &impostor)]);
+    assert_eq!(c.run(&wrong).err(), Some(TxError::MissingPqSignature));
+    // A signature lifted from another transaction does not verify either.
+    let other = c.pq_tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 2_000)], &[&alice], &[(&alice, &key)]);
+    let mut replayed = c.pq_tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice], &[(&alice, &key)]);
+    let at = replayed.message.instructions.iter().position(|i| replayed.message.account_keys[i.program_id_index as usize] == pq::PQ_PROGRAM).unwrap();
+    let from = other.message.instructions.iter().position(|i| other.message.account_keys[i.program_id_index as usize] == pq::PQ_PROGRAM).unwrap();
+    replayed.message.instructions[at].data = other.message.instructions[from].data.clone();
+    replayed.signatures = vec![];
+    let mut replayed = Transaction::new_unsigned(replayed.message);
+    replayed.sign(&[&alice], c.rt.latest_blockhash());
+    assert_eq!(c.run(&replayed).err(), Some(TxError::MissingPqSignature));
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 0);
+
+    // Both signatures: accepted, fee for two signatures.
+    let tx = c.pq_tx(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice], &[(&alice, &key)]);
+    let r = c.run(&tx).unwrap();
+    assert_eq!(r.status, Ok(()));
+    assert_eq!(r.fee, 10);
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 1_000);
+    assert_eq!(c.rt.fee_for(&tx), 10);
+
+    // Unprotected accounts keep working with ed25519 only.
+    let tx = c.tx(&[ix::transfer(&bob.pubkey(), &alice.pubkey(), 1)], &[&bob]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
 }

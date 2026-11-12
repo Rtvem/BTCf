@@ -69,6 +69,8 @@ pub struct Shared {
     pub fed: Federation,
     pub me: usize,
     pub validator: Keypair,
+    /// The validator's ML-DSA-65 key: its attestations carry both signatures once it is registered.
+    pub validator_pq: Option<btcf_runtime::pq::PqKeypair>,
     pub bitcoin_key: SecretKey,
     pub btc: BitcoinRpc,
     /// The node this validator runs first; others are only read for registered recipients.
@@ -226,7 +228,12 @@ impl Shared {
     /// Signs and sends one system instruction with this validator's key.
     fn submit(&self, i: solana_instruction::Instruction) -> Result<String> {
         let node = self.own_node();
-        let tx = Transaction::new_signed_with_payer(&[i], Some(&self.validator.pubkey()), &[&self.validator], node.latest_blockhash()?);
+        let blockhash = node.latest_blockhash()?;
+        let me = self.validator.pubkey();
+        let tx = match &self.validator_pq {
+            Some(pq) => btcf_runtime::pq::sign_transaction(&[i], &[&self.validator], &[(&me, pq)], blockhash),
+            None => Transaction::new_signed_with_payer(&[i], Some(&me), &[&self.validator], blockhash),
+        };
         node.send(&tx).map(|s| s.to_string())
     }
 
@@ -284,6 +291,7 @@ impl Bridge {
     /// `dir/bridge/`). `nodes[0]` is the validator's own node. `peers`: the other bridges.
     pub fn new(cfg: BridgeConfig, dir: &Path, btc: BitcoinRpc, nodes: Vec<RpcClient>, peers: Vec<RpcClient>) -> Result<Self> {
         let validator = btcf_node::keyfile::read(&dir.join("identity.json"))?;
+        let validator_pq = btcf_node::keyfile::read_pq(&dir.join("identity.json"))?;
         let bitcoin_key = read_bitcoin_key(&dir.join("bitcoin.key"))?;
         let me = cfg
             .validator_keys()?
@@ -299,7 +307,7 @@ impl Bridge {
         let state_path = state_dir.join("state.json");
         let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Ok(Self {
-            shared: Arc::new(Shared { cfg, fed, me, validator, bitcoin_key, btc, nodes, state_path, state: Mutex::new(state) }),
+            shared: Arc::new(Shared { cfg, fed, me, validator, validator_pq, bitcoin_key, btc, nodes, state_path, state: Mutex::new(state) }),
             peers,
             dir: state_dir,
             watched: BTreeMap::new(),

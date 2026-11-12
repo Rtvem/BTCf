@@ -10,6 +10,9 @@ const ascii = (s: string): Uint8Array => new TextEncoder().encode(s);
 
 export const TOKEN_PROGRAM = new PublicKey(ascii('BTCf-token-program-v1___________'));
 export const BANK_PROGRAM = new PublicKey(ascii('BTCf-bank-program-v1____________'));
+/** Built-in ML-DSA verification program. Its instruction data is the raw 3309-byte signature. */
+export const PQ_PROGRAM = new PublicKey(ascii('BTCf-pq-auth-program-v1_________'));
+export const PQ_PUBLIC_KEY_LEN = 1952;
 
 class Writer {
   private readonly parts: number[] = [];
@@ -146,4 +149,118 @@ export function check(account: PublicKey, blockhash: Uint8Array): Instruction {
 /** Stops validating and unlocks the bond. */
 export function leave(account: PublicKey): Instruction {
   return bank(new Writer().u32(17).done(), [w(account, true)]);
+}
+
+/**
+ * Registers the account's ML-DSA-65 key: from then on each of its transactions needs both an
+ * ed25519 and an ML-DSA signature. The transaction must already carry a signature by the new key.
+ */
+export function registerPqKey(account: PublicKey, key: Uint8Array): Instruction {
+  if (key.length !== PQ_PUBLIC_KEY_LEN) throw new Error(`an ML-DSA-65 public key is ${PQ_PUBLIC_KEY_LEN} bytes`);
+  return bank(new Writer().u32(18).vec(key).done(), [ro(account, true)]);
+}
+
+/** Slot for `signer`'s ML-DSA signature; its data is filled in after the message is compiled. */
+export function pqAuthPlaceholder(signer: PublicKey): Instruction {
+  return { programId: PQ_PROGRAM, accounts: [ro(signer, true)], data: new Uint8Array(0) };
+}
+
+function bankVariant(ix: Instruction): number | null {
+  if (!ix.programId.equals(BANK_PROGRAM) || ix.data.length < 4) return null;
+  return new DataView(ix.data.buffer, ix.data.byteOffset, 4).getUint32(0, true);
+}
+
+export interface PreparedInstructions {
+  instructions: Instruction[];
+  /** The transaction must carry this account's ML-DSA signature. */
+  needsPq: boolean;
+  /** A validator stake is being locked and no ML-DSA public key was supplied yet. */
+  needsNewKey: boolean;
+}
+
+/**
+ * A protected account signs every transaction with ML-DSA. Locking a validator stake
+ * (`Join`) registers the key in the same transaction when the chain does not have one yet.
+ */
+export function prepareForAccount(
+  instructions: Instruction[],
+  account: PublicKey,
+  onChainPq: boolean,
+  pqPublicKey: Uint8Array | null,
+): PreparedInstructions {
+  const has = (variant: number) => instructions.some((ix) => bankVariant(ix) === variant);
+  if (has(14) && !onChainPq && !has(18)) {
+    if (!pqPublicKey) return { instructions, needsPq: false, needsNewKey: true };
+    const next = [registerPqKey(account, pqPublicKey), ...instructions];
+    return { instructions: next, needsPq: true, needsNewKey: false };
+  }
+  const needsPq = onChainPq || has(18);
+  if (needsPq && !pqPublicKey) throw new Error('ce compte est protégé par ML-DSA-65, mais cette graine n’est pas dans le navigateur');
+  return { instructions, needsPq, needsNewKey: false };
+}
+
+/**
+ * Loads or creates an ML-DSA key only when this transaction must carry one.
+ * An ordinary transfer of an unprotected account does not touch the key.
+ */
+export async function resolvePreparedAccount(
+  instructions: Instruction[],
+  account: PublicKey,
+  onChainPq: boolean,
+  key: Uint8Array | null,
+  seed: Uint8Array | null,
+  loadSeed: (seed: Uint8Array) => Promise<Uint8Array>,
+  generate: () => Promise<Uint8Array>,
+): Promise<{ prepared: PreparedInstructions; key: Uint8Array | null }> {
+  let current = key;
+  if (onChainPq && !current && seed) current = await loadSeed(seed);
+  let prepared = prepareForAccount(instructions, account, onChainPq, current);
+  if (prepared.needsNewKey) {
+    if (!current && seed) current = await loadSeed(seed);
+    if (!current) current = await generate();
+    prepared = prepareForAccount(instructions, account, onChainPq, current);
+  }
+  return { prepared, key: current };
+}
+
+/** Fee of one ordinary transfer: the ed25519 signature, plus the ML-DSA signature when the account must send one. */
+export function accountTxFee(feePerSignature: number, mlDsa: boolean): number {
+  return feePerSignature * (mlDsa ? 2 : 1);
+}
+
+/** What this wallet pays. Epoch close and validator-reward claims are system transactions: the chain charges nothing, even with an ML-DSA signature. A stake always signs with ML-DSA. */
+export function actionFee(feePerSignature: number, kind: 'transfer' | 'stake' | 'free', mlDsa: boolean): number {
+  if (kind === 'free') return 0;
+  return accountTxFee(feePerSignature, kind === 'stake' || mlDsa);
+}
+
+const TX_ERRORS: Record<string, string> = {
+  // The chain uses this both when the signature is absent and when it does not verify under the registered key.
+  MissingPqSignature: 'signature ML-DSA absente ou différente de la clé enregistrée',
+  InvalidPqKey: 'clé ML-DSA refusée',
+  InsufficientBalance: 'solde insuffisant (la mise d’un candidat validateur reste verrouillée)',
+  InsufficientFundsForFee: 'pas assez de BTCf pour payer le frais réseau',
+  BlockhashNotFound: 'transaction expirée, réessayez',
+  AlreadyProcessed: 'transaction déjà traitée',
+};
+
+/** French explanation of a chain error, or null when it is not one of these. */
+export function explainTxError(text: string): string | null {
+  const key = Object.keys(TX_ERRORS).find((name) => text.includes(name));
+  return key ? TX_ERRORS[key] : null;
+}
+
+/** One transaction at a time. A second call throws until the first is released. */
+export function createSendGate(): () => () => void {
+  let busy = false;
+  return () => {
+    if (busy) throw new Error('une transaction est déjà en cours');
+    busy = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      busy = false;
+    };
+  };
 }

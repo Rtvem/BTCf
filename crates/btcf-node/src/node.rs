@@ -11,20 +11,21 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use btcf_runtime::{Genesis, Hash, Keypair, Pubkey, Signer, Transaction, TxError};
+use btcf_runtime::{Genesis, Hash, Pubkey, Transaction, TxError};
 
 use crate::chain::{wall_secs, Chain, ChainError, Clock};
 use crate::consensus::{Consensus, Output, Timeout, Timeouts};
 use crate::net::{encode, ConnId, NetEvent, Network, PeerSender};
-use crate::types::Message;
+use crate::types::{Identity, Message};
 
 /// Finalized blocks sent per sync reply.
 pub const SYNC_BATCH: u64 = 32;
 
 pub struct Config {
     pub genesis: Genesis,
-    /// The node's identity; it votes and proposes if it is in the validator set.
-    pub key: Keypair,
+    /// The node's identity (ed25519, and ML-DSA once registered); it votes and proposes if it is in
+    /// the validator set.
+    pub key: Identity,
     /// Where blocks are persisted; `None` keeps everything in memory.
     pub data_dir: Option<PathBuf>,
     pub p2p: TcpListener,
@@ -35,6 +36,10 @@ pub struct Config {
     pub timeouts: Timeouts,
     /// Pause after a block is finalized before the next height starts (Tendermint's commit timeout).
     pub block_ms: u64,
+    /// `Some(ms)`: a height starts only for new transactions (or when a peer started it), with an
+    /// empty block at most every `ms` as a heartbeat: an idle chain does not grow. `None`: a block
+    /// every `block_ms`, empty or not.
+    pub idle_block_ms: Option<u64>,
     /// Bitcoin side, for `btcf_getDepositAddress` / `btcf_getReserve`.
     pub bridge: Option<crate::bridge::BridgeConfig>,
 }
@@ -85,7 +90,7 @@ pub struct Node {
     pub chain: Chain,
     pub consensus: Consensus,
     pub bridge: Option<crate::bridge::NodeBridge>,
-    key: Keypair,
+    key: Identity,
     peers: BTreeMap<ConnId, PeerSender>,
     peer_heights: HashMap<ConnId, u64>,
     timers: BinaryHeap<Reverse<(Instant, u64)>>,
@@ -93,6 +98,10 @@ pub struct Node {
     seq: u64,
     last_sync: Option<Instant>,
     block_ms: u64,
+    idle_block_ms: Option<u64>,
+    last_decided: Instant,
+    /// A `NextHeight` check is scheduled (at most one at a time).
+    poll_pending: bool,
     height_started: Instant,
     /// Milliseconds from the start of a height to its finalization, for the last blocks.
     pub finality_ms: VecDeque<u64>,
@@ -100,13 +109,14 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(genesis: Genesis, key: Keypair, data_dir: Option<PathBuf>, timeouts: Timeouts, block_ms: u64, clock: Clock) -> Result<Self, ChainError> {
+    pub fn new(genesis: Genesis, key: Identity, data_dir: Option<PathBuf>, timeouts: Timeouts, block_ms: u64, clock: Clock) -> Result<Self, ChainError> {
         let me = key.pubkey();
         let chain = match &data_dir {
             Some(dir) => Chain::open(genesis, me, clock, dir)?,
             None => Chain::new(genesis, me, clock)?,
         };
-        let consensus = Consensus::new(chain.chain_id(), key.insecure_clone(), chain.validators(), chain.height() + 1, timeouts);
+        // At rest after the last finalized block: the first height starts like any other (`advance`).
+        let consensus = Consensus::idle(chain.chain_id(), key.duplicate(), chain.validators(), chain.pq_keys(), chain.height(), timeouts);
         Ok(Self {
             chain,
             consensus,
@@ -119,6 +129,9 @@ impl Node {
             seq: 0,
             last_sync: None,
             block_ms,
+            idle_block_ms: None,
+            last_decided: Instant::now(),
+            poll_pending: false,
             height_started: Instant::now(),
             finality_ms: VecDeque::new(),
             network: None,
@@ -130,6 +143,7 @@ impl Node {
         let registry = cfg.data_dir.as_ref().map(|d| d.join("deposit-recipients.json"));
         let mut node = Node::new(cfg.genesis, cfg.key, cfg.data_dir, cfg.timeouts, cfg.block_ms, Box::new(wall_secs))?;
         node.bridge = cfg.bridge.map(|b| crate::bridge::NodeBridge::new(b, registry));
+        node.idle_block_ms = cfg.idle_block_ms;
         let (tx, rx) = mpsc::channel::<Event>();
         let p2p_addr = cfg.p2p.local_addr()?;
         let sink_tx = tx.clone();
@@ -143,8 +157,7 @@ impl Node {
         let join = thread::Builder::new()
             .name("core".into())
             .spawn(move || {
-                let outs = node.consensus.start(&mut node.chain);
-                node.handle_outputs(outs);
+                node.poll();
                 loop {
                     let wait = node.timers.peek().map_or(Duration::from_secs(3600), |Reverse((t, _))| {
                         t.saturating_duration_since(Instant::now())
@@ -213,6 +226,7 @@ impl Node {
     pub fn submit(&mut self, tx: Transaction, preflight: bool) -> Result<btcf_runtime::Signature, TxError> {
         let sig = self.chain.submit(tx.clone(), preflight)?;
         self.broadcast(&Message::Tx(Box::new(tx)));
+        self.on_new_tx();
         Ok(sig)
     }
 
@@ -244,7 +258,9 @@ impl Node {
                 self.note_peer_height(conn, height);
             }
             Message::Tx(tx) => {
-                let _ = self.chain.submit(*tx, false);
+                if self.chain.submit(*tx, false).is_ok() {
+                    self.on_new_tx();
+                }
             }
             Message::SyncRequest { from } => {
                 let to = self.chain.height().min(from.saturating_add(SYNC_BATCH - 1));
@@ -258,7 +274,7 @@ impl Node {
                 self.note_peer_height(conn, h);
                 match self.chain.apply_synced(*block, cert) {
                     Ok(true) => {
-                        self.catch_up();
+                        self.advance(false);
                         let known = self.peer_heights.get(&conn).copied().unwrap_or(0);
                         if self.chain.height() % SYNC_BATCH == 0 && known > self.chain.height() {
                             self.request_sync(conn, true);
@@ -278,16 +294,47 @@ impl Node {
                 self.note_peer_height(conn, h.saturating_sub(1));
                 let outs = self.consensus.on_message(m, &mut self.chain);
                 self.handle_outputs(outs);
+                // A peer already runs the next height: join it even with nothing to propose.
+                if h == self.chain.height() + 1 {
+                    self.advance(true);
+                }
             }
         }
     }
 
-    /// Moves consensus to the height after the last finalized block, if it is behind.
-    fn catch_up(&mut self) {
-        if self.consensus.height() <= self.chain.height() {
-            self.height_started = Instant::now();
-            let outs = self.consensus.next_height(self.chain.height() + 1, self.chain.validators(), &mut self.chain);
-            self.handle_outputs(outs);
+    /// Whether the next height should start: always without an idle policy; otherwise for new
+    /// transactions, or as a heartbeat once `idle_block_ms` passed without a block.
+    fn has_work(&self) -> bool {
+        match self.idle_block_ms {
+            None => true,
+            Some(ms) => self.chain.has_new_work() || self.last_decided.elapsed() >= Duration::from_millis(ms),
+        }
+    }
+
+    /// Starts the height after the last finalized block if consensus is at rest and there is work
+    /// (or `force`: a peer already started it).
+    fn advance(&mut self, force: bool) {
+        if self.consensus.height() > self.chain.height() || !(force || self.has_work()) {
+            return;
+        }
+        self.height_started = Instant::now();
+        let outs = self.consensus.next_height(self.chain.height() + 1, self.chain.validators(), self.chain.pq_keys(), &mut self.chain);
+        self.handle_outputs(outs);
+    }
+
+    /// Periodic check while at rest (one pending at a time).
+    fn poll(&mut self) {
+        self.advance(false);
+        if !self.poll_pending && self.consensus.height() <= self.chain.height() {
+            self.poll_pending = true;
+            self.schedule(Duration::from_millis(self.block_ms), Timer::NextHeight);
+        }
+    }
+
+    /// A transaction entered the mempool: start a height now if at rest, after the commit pause.
+    fn on_new_tx(&mut self) {
+        if self.last_decided.elapsed() >= Duration::from_millis(self.block_ms) {
+            self.advance(false);
         }
     }
 
@@ -308,7 +355,10 @@ impl Node {
                     let outs = self.consensus.on_timeout(t, h, r, &mut self.chain);
                     self.handle_outputs(outs);
                 }
-                Some(Timer::NextHeight) => self.catch_up(),
+                Some(Timer::NextHeight) => {
+                    self.poll_pending = false;
+                    self.poll();
+                }
                 None => {}
             }
         }
@@ -332,7 +382,11 @@ impl Node {
                         }
                         Err(e) => eprintln!("decided block {h} could not be applied: {e}"),
                     }
-                    self.schedule(Duration::from_millis(self.block_ms), Timer::NextHeight);
+                    self.last_decided = Instant::now();
+                    if !self.poll_pending {
+                        self.poll_pending = true;
+                        self.schedule(Duration::from_millis(self.block_ms), Timer::NextHeight);
+                    }
                 }
             }
         }

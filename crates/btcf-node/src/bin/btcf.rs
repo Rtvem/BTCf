@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! btcf [--url http://127.0.0.1:8899] <command>
-//!   keygen --out FILE                         new test keypair (Solana JSON format)
+//!   keygen --out FILE                         new test keypair (Solana JSON format) + ML-DSA-65 seed (FILE.pq.json)
+//!   pq-register --key FILE                    register the ML-DSA-65 key: from then on every tx needs both signatures
 //!   address --key FILE
 //!   mint-info --key FILE --bridge FILE         reserve address and existing account for a Bitcoin mint
 //!   join --key FILE                            lock 1 BTC of BTCf to become a validator
@@ -32,7 +33,9 @@ use std::time::{Duration, Instant};
 use btcf_node::bridge::BridgeConfig;
 use btcf_node::client::RpcClient;
 use btcf_node::keyfile::{self, format_amount, parse_amount};
+use btcf_node::types::Identity;
 use btcf_runtime::instruction as ix;
+use btcf_runtime::pq::{self, PqKeypair};
 use btcf_runtime::{Keypair, Pubkey, Signer, Transaction};
 use serde_json::{json, Value};
 use solana_instruction::Instruction;
@@ -48,8 +51,9 @@ impl Args {
         self.value(name).ok_or_else(|| format!("missing {name}"))
     }
 
-    fn key(&self, name: &str) -> Result<Keypair, String> {
-        keyfile::read(&PathBuf::from(self.need(name)?))
+    /// A key file and, if it exists beside it, its ML-DSA-65 companion.
+    fn key(&self, name: &str) -> Result<Identity, String> {
+        keyfile::read_identity(&PathBuf::from(self.need(name)?))
     }
 
     fn num(&self, name: &str) -> Result<u64, String> {
@@ -88,9 +92,28 @@ fn hex(s: &str) -> Result<Vec<u8>, String> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "invalid hex".to_string())).collect()
 }
 
+/// Signs `ixs` with `signers` (the first one pays the fee): ed25519, plus ML-DSA-65 for each signer
+/// whose post-quantum key is registered on chain (or for all who have one, with `all_pq`).
+fn sign(c: &RpcClient, ixs: &[Instruction], signers: &[&Identity], all_pq: bool) -> Result<Transaction, String> {
+    let mut pq: Vec<(Pubkey, &PqKeypair)> = Vec::new();
+    for s in signers {
+        if let Some(k) = &s.pq {
+            if all_pq || c.balance(&s.pubkey())?["postQuantum"].as_bool() == Some(true) {
+                pq.push((s.pubkey(), k));
+            }
+        }
+    }
+    let keys: Vec<&Keypair> = signers.iter().map(|s| &s.key).collect();
+    let pq: Vec<(&Pubkey, &PqKeypair)> = pq.iter().map(|(p, k)| (p, *k)).collect();
+    Ok(pq::sign_transaction(ixs, &keys, &pq, c.latest_blockhash()?))
+}
+
 /// Signs `ixs` with `signers` (the first one pays the fee), sends and waits for finalization.
-fn send(c: &RpcClient, ixs: &[Instruction], signers: &[&Keypair]) -> Result<(), String> {
-    let tx = Transaction::new_signed_with_payer(ixs, Some(&signers[0].pubkey()), signers, c.latest_blockhash()?);
+fn send(c: &RpcClient, ixs: &[Instruction], signers: &[&Identity]) -> Result<(), String> {
+    send_signed(c, sign(c, ixs, signers, false)?, signers)
+}
+
+fn send_signed(c: &RpcClient, tx: Transaction, signers: &[&Identity]) -> Result<(), String> {
     let fee = c.call("getFeeForMessage", json!([base64_message(&tx)]))?["value"].as_u64().unwrap_or(0);
     let t0 = Instant::now();
     let sig = c.send(&tx)?;
@@ -113,8 +136,8 @@ fn base64_message(tx: &Transaction) -> String {
     base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&tx.message).unwrap())
 }
 
-fn keys_list(args: &Args) -> Result<Vec<Keypair>, String> {
-    args.need("--keys")?.split(',').map(|p| keyfile::read(&PathBuf::from(p))).collect()
+fn keys_list(args: &Args) -> Result<Vec<Identity>, String> {
+    args.need("--keys")?.split(',').map(|p| keyfile::read_identity(&PathBuf::from(p))).collect()
 }
 
 fn print(v: Value) {
@@ -133,8 +156,18 @@ fn run(args: &Args) -> Result<(), String> {
             }
             let k = Keypair::new();
             keyfile::write(&out, &k)?;
+            // An independent post-quantum key, registered later with `pq-register`.
+            keyfile::write_pq(&out, &PqKeypair::generate())?;
             println!("{}", k.pubkey());
+            println!("ML-DSA-65 key: {}", keyfile::pq_path(&out).display());
             Ok(())
+        }
+        "pq-register" => {
+            let k = args.key("--key")?;
+            let pq = k.pq.clone().ok_or_else(|| format!("no {} beside the key", keyfile::pq_path(&PathBuf::from(args.need("--key").unwrap())).display()))?;
+            // Signed with the new key too: proof that the account holds it.
+            let tx = sign(&c, &[ix::register_pq_key(&k.pubkey(), pq.public_key())], &[&k], true)?;
+            send_signed(&c, tx, &[&k])
         }
         "address" => {
             println!("{}", args.key("--key")?.pubkey());
@@ -271,7 +304,7 @@ fn run(args: &Args) -> Result<(), String> {
             let n = args.num("--count")?.max(1);
             let (mut accept, mut fin) = (Vec::new(), Vec::new());
             for i in 0..n {
-                let tx = Transaction::new_signed_with_payer(&[ix::transfer(&k.pubkey(), &to, 1 + i)], Some(&k.pubkey()), &[&k], c.latest_blockhash()?);
+                let tx = sign(&c, &[ix::transfer(&k.pubkey(), &to, 1 + i)], &[&k], false)?;
                 let t0 = Instant::now();
                 let sig = c.send(&tx)?;
                 let a = t0.elapsed();

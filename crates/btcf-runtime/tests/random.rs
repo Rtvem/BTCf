@@ -71,6 +71,7 @@ impl Sim {
             params: GenesisParams { min_deposit_sats: 1_000, min_redeem_sats: 1_000, min_stake: 1, ..Default::default() },
             validators: validators.iter().map(|k| k.pubkey()).collect(),
             fee_per_signature: 3,
+            pq_keys: Vec::new(),
         };
         Self {
             rt: Runtime::new(&genesis).unwrap(),

@@ -2,7 +2,7 @@
 
 import type { Keypair } from './keys.ts';
 import { signTransaction, toBase64 } from './transaction.ts';
-import type { Instruction } from './transaction.ts';
+import type { Instruction, PqSigner } from './transaction.ts';
 import { base58Encode } from './encoding.ts';
 
 export class RpcError extends Error {
@@ -23,7 +23,12 @@ export interface Ledger {
   annualRate: string; validatorShare: string; stakerShare: string; asOf: number;
 }
 
-export interface Account { btcf: number; sbtcf: number; sbtcfValue: number }
+export interface Account {
+  btcf: number; sbtcf: number; sbtcfValue: number;
+  postQuantum?: boolean;
+  /** Hex ML-DSA-65 public key registered on chain, when the node reports it. */
+  postQuantumKey?: string | null;
+}
 
 export interface SendResult {
   signature: string;
@@ -37,10 +42,13 @@ export interface SendResult {
 
 export class BtcfRpc {
   readonly url: string;
+  /** A call that has not answered after this long fails instead of hanging forever. */
+  readonly timeoutMs: number;
   private id = 0;
 
-  constructor(url = 'http://127.0.0.1:8899') {
+  constructor(url = 'http://127.0.0.1:8899', timeoutMs = 15_000) {
     this.url = url;
+    this.timeoutMs = timeoutMs;
   }
 
   async call<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
@@ -49,6 +57,7 @@ export class BtcfRpc {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: this.id, method, params }),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) throw new RpcError(res.status, `HTTP ${res.status}`);
     const body = (await res.json()) as { result?: T; error?: { code: number; message: string } };
@@ -79,15 +88,15 @@ export class BtcfRpc {
   }
 
   /** Network fee of a set of instructions signed by `signers` (0 for federation/system ones). */
-  async fee(instructions: Instruction[], signers: Keypair[]): Promise<number> {
-    const tx = await signTransaction(instructions, signers, await this.latestBlockhash());
+  async fee(instructions: Instruction[], signers: Keypair[], pq: PqSigner[] = []): Promise<number> {
+    const tx = await signTransaction(instructions, signers, await this.latestBlockhash(), pq);
     const r = await this.call<{ value: number }>('getFeeForMessage', [toBase64(tx.message.bytes)]);
     return r.value;
   }
 
   /** Signs, sends and waits for finalization. Throws if the node rejects the transaction. */
-  async send(instructions: Instruction[], signers: Keypair[], timeoutMs = 60_000): Promise<SendResult> {
-    const tx = await signTransaction(instructions, signers, await this.latestBlockhash());
+  async send(instructions: Instruction[], signers: Keypair[], timeoutMs = 60_000, pq: PqSigner[] = []): Promise<SendResult> {
+    const tx = await signTransaction(instructions, signers, await this.latestBlockhash(), pq);
     const t0 = performance.now();
     const signature = await this.call<string>('sendTransaction', [toBase64(tx.wire), { encoding: 'base64' }]);
     const acceptedMs = performance.now() - t0;

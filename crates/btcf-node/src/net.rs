@@ -41,7 +41,7 @@ impl PeerSender {
     }
 }
 
-/// Where connection events go; returns alse once the node has stopped.
+/// Where connection events go; returns `false` once the node has stopped.
 pub type Sink = Arc<dyn Fn(NetEvent) -> bool + Send + Sync>;
 
 pub fn encode(msg: &Message) -> Arc<Vec<u8>> {

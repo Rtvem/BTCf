@@ -24,6 +24,7 @@ struct Net {
     rpc: Vec<std::net::SocketAddr>,
     dirs: Vec<PathBuf>,
     handles: Vec<Option<Handle>>,
+    idle_block_ms: Option<u64>,
 }
 
 fn listener() -> TcpListener {
@@ -31,21 +32,25 @@ fn listener() -> TcpListener {
 }
 
 impl Net {
-    fn start(n: usize) -> Self {
+    fn start(n: usize, idle_block_ms: Option<u64>) -> Self {
         let keys: Vec<Keypair> = (0..n).map(|i| Keypair::new_from_array([40 + i as u8; 32])).collect();
         let genesis = Genesis {
             genesis_ts: btcf_node::chain::wall_secs() - 5,
             params: GenesisParams { min_deposit_sats: 1_000, min_redeem_sats: 1_000, ..Default::default() },
             validators: keys.iter().map(|k| k.pubkey()).collect(),
             fee_per_signature: FEE,
+            pq_keys: Vec::new(),
         };
-        let base = std::env::temp_dir().join(format!("btcf-net-{}-{}", std::process::id(), btcf_node::chain::wall_ms()));
+        // Tests run in parallel in one process: a counter keeps their block logs apart.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n_net = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("btcf-net-{}-{}-{n_net}", std::process::id(), btcf_node::chain::wall_ms()));
         let p2p_l: Vec<TcpListener> = (0..n).map(|_| listener()).collect();
         let rpc_l: Vec<TcpListener> = (0..n).map(|_| listener()).collect();
         let p2p: Vec<_> = p2p_l.iter().map(|l| l.local_addr().unwrap()).collect();
         let rpc: Vec<_> = rpc_l.iter().map(|l| l.local_addr().unwrap()).collect();
         let dirs: Vec<PathBuf> = (0..n).map(|i| base.join(format!("v{i}"))).collect();
-        let mut net = Net { genesis, keys, p2p, rpc, dirs, handles: Vec::new() };
+        let mut net = Net { genesis, keys, p2p, rpc, dirs, handles: Vec::new(), idle_block_ms };
         for (i, (p, r)) in p2p_l.into_iter().zip(rpc_l).enumerate() {
             let h = net.spawn(i, p, r);
             net.handles.push(Some(h));
@@ -56,7 +61,7 @@ impl Net {
     fn spawn(&self, i: usize, p2p: TcpListener, rpc: TcpListener) -> Handle {
         Node::spawn(Config {
             genesis: self.genesis.clone(),
-            key: self.keys[i].insecure_clone(),
+            key: self.keys[i].insecure_clone().into(),
             data_dir: Some(self.dirs[i].clone()),
             p2p,
             peers: self.p2p.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| *a).collect(),
@@ -64,6 +69,7 @@ impl Net {
             web_dir: None,
             timeouts: Timeouts { propose: (800, 200), prevote: (300, 100), precommit: (300, 100), rebroadcast: 500 },
             block_ms: 100,
+            idle_block_ms: self.idle_block_ms,
             bridge: None,
         })
         .unwrap()
@@ -125,7 +131,8 @@ impl Drop for Net {
 
 #[test]
 fn four_validators_over_tcp_end_to_end() {
-    let net = Net::start(4);
+    // A block every 100 ms, even empty (idle_block_ms: None).
+    let net = Net::start(4, None);
     let alice = Keypair::new_from_array([1; 32]);
     let bob = Keypair::new_from_array([2; 32]);
     let sponsor = Keypair::new_from_array([3; 32]);
@@ -218,4 +225,84 @@ fn four_validators_over_tcp_end_to_end() {
     assert!(producers.len() >= 3, "blocks were produced by {producers:?}");
     let net_info = net.client(0).call("btcf_getNetwork", json!([])).unwrap();
     eprintln!("network: {net_info}");
+}
+
+#[test]
+fn an_idle_chain_does_not_grow() {
+    // Blocks only for transactions; the empty-block heartbeat (an hour) never fires during the test.
+    let net = Net::start(4, Some(3_600_000));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(net.client(0).slot().unwrap(), 0, "no transaction, no block");
+
+    let alice = Keypair::new_from_array([1; 32]);
+    let bob = Keypair::new_from_array([2; 32]);
+    net.deposit(&alice.pubkey(), UNIT, 1);
+    net.run(2, &[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000)], &[&alice]).unwrap();
+    let busy = net.client(2).slot().unwrap();
+    assert!(busy >= 2, "two transactions, {busy} blocks");
+    for i in 0..4 {
+        net.wait_slot(i, busy);
+    }
+
+    std::thread::sleep(Duration::from_secs(2));
+    for i in 0..4 {
+        assert_eq!(net.client(i).slot().unwrap(), busy, "node {i}: no new block once the mempool is empty");
+    }
+    assert_eq!(net.account(3, &bob.pubkey()).0, 1_000);
+}
+
+/// Throughput on 4 local nodes (one machine): pre-signed transfers sent in parallel to the four
+/// RPC servers, timed until the last one is finalized.
+/// `cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn throughput() {
+    const SENDERS: usize = 16;
+    const PER_SENDER: u64 = 250;
+    let net = Net::start(4, Some(60_000));
+    let senders: Vec<Keypair> = (0..SENDERS).map(|i| Keypair::new_from_array([100 + i as u8; 32])).collect();
+    for (i, s) in senders.iter().enumerate() {
+        net.deposit(&s.pubkey(), UNIT, 10 + i as u8);
+    }
+    let bob = Keypair::new_from_array([2; 32]).pubkey();
+    let blockhash = net.client(0).latest_blockhash().unwrap();
+    let mut txs = Vec::new();
+    for s in &senders {
+        for i in 0..PER_SENDER {
+            txs.push(Transaction::new_signed_with_payer(&[ix::transfer(&s.pubkey(), &bob, 1 + i)], Some(&s.pubkey()), &[s], blockhash));
+        }
+    }
+    let total = txs.len();
+    let expected: u64 = SENDERS as u64 * (1..=PER_SENDER).sum::<u64>();
+    let slot0 = net.client(0).slot().unwrap();
+    let t0 = Instant::now();
+    let chunks: Vec<Vec<Transaction>> = (0..4).map(|k| txs.iter().skip(k).step_by(4).cloned().collect()).collect();
+    let threads: Vec<_> = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(k, chunk)| {
+            let addr = net.rpc[k];
+            std::thread::spawn(move || {
+                let c = RpcClient::from_addr(addr);
+                chunk.iter().filter(|tx| c.send(tx).is_err()).count()
+            })
+        })
+        .collect();
+    let refused: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    let sent = t0.elapsed();
+    loop {
+        if net.account(0, &bob).0 == expected {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(600), "not all transfers finalized");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let done = t0.elapsed();
+    let blocks = net.client(0).slot().unwrap() - slot0;
+    eprintln!(
+        "throughput: {total} transfers ({refused} refused), accepted in {sent:?} ({:.0} tx/s), all final in {done:?} ({:.0} tx/s), {blocks} blocks",
+        total as f64 / sent.as_secs_f64(),
+        total as f64 / done.as_secs_f64()
+    );
+    assert_eq!(refused, 0);
 }

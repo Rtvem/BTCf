@@ -48,6 +48,8 @@ fn render() -> String {
         ("declare_signer", ix::declare_signer(&a, [0x02; 33])),
         ("check", ix::check(&a, [0x33; 32])),
         ("leave", ix::leave(&a)),
+        ("register_pq_key", ix::register_pq_key(&a, &[0x44; btcf_runtime::pq::PUBLIC_KEY_LEN])),
+        ("pq_auth_placeholder", btcf_runtime::pq::auth_placeholder(&a)),
     ];
     // A complete signed transfer: deterministic ed25519 key and fixed blockhash.
     let payer = Keypair::new_from_array([9; 32]);
@@ -60,7 +62,8 @@ fn render() -> String {
     let wire = bincode::serialize(&tx).unwrap();
     let body: Vec<String> = cases.iter().map(|(n, i)| entry(n, i)).collect();
     format!(
-        "{{\n  \"tokenProgram\": \"{TOKEN_PROGRAM}\",\n  \"bankProgram\": \"{BANK_PROGRAM}\",\n  \"instructions\": [\n{}\n  ],\n  \"signedTransfer\": {{\"secretSeed\":\"{}\",\"payer\":\"{}\",\"to\":\"{b}\",\"amount\":1000,\"blockhash\":\"{}\",\"wireHex\":\"{}\"}}\n}}\n",
+        "{{\n  \"tokenProgram\": \"{TOKEN_PROGRAM}\",\n  \"bankProgram\": \"{BANK_PROGRAM}\",\n  \"pqProgram\": \"{}\",\n  \"instructions\": [\n{}\n  ],\n  \"signedTransfer\": {{\"secretSeed\":\"{}\",\"payer\":\"{}\",\"to\":\"{b}\",\"amount\":1000,\"blockhash\":\"{}\",\"wireHex\":\"{}\"}}\n}}\n",
+        btcf_runtime::pq::PQ_PROGRAM,
         body.join(",\n"),
         hex(&[9u8; 32]),
         payer.pubkey(),

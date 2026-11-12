@@ -22,6 +22,7 @@ interface Vector {
 const vectors = JSON.parse(readFileSync(new URL('../../../docs/instruction-vectors.json', import.meta.url), 'utf8')) as {
   tokenProgram: string;
   bankProgram: string;
+  pqProgram: string;
   instructions: Vector[];
   signedTransfer: { secretSeed: string; payer: string; to: string; amount: number; blockhash: string; wireHex: string };
 };
@@ -32,6 +33,7 @@ const keyOf = (name: string, i: number): PublicKey => new PublicKey(byName.get(n
 test('program ids', () => {
   assert.equal(ix.TOKEN_PROGRAM.toBase58(), vectors.tokenProgram);
   assert.equal(ix.BANK_PROGRAM.toBase58(), vectors.bankProgram);
+  assert.equal(ix.PQ_PROGRAM.toBase58(), vectors.pqProgram);
 });
 
 test('every instruction encodes like the Rust runtime', () => {
@@ -62,6 +64,8 @@ test('every instruction encodes like the Rust runtime', () => {
     ['declare_signer', ix.declareSigner(a, new Uint8Array(33).fill(0x02))],
     ['check', ix.check(a, new Uint8Array(32).fill(0x33))],
     ['leave', ix.leave(a)],
+    ['register_pq_key', ix.registerPqKey(a, new Uint8Array(ix.PQ_PUBLIC_KEY_LEN).fill(0x44))],
+    ['pq_auth_placeholder', ix.pqAuthPlaceholder(a)],
   ];
   assert.equal(ours.length, vectors.instructions.length, 'every frozen instruction is covered');
   for (const [name, i] of ours) {

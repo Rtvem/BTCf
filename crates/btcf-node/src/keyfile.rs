@@ -4,7 +4,10 @@
 
 use std::path::Path;
 
+use btcf_runtime::pq::PqKeypair;
 use btcf_runtime::Keypair;
+
+use crate::types::Identity;
 
 pub fn read(path: &Path) -> Result<Keypair, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -13,10 +16,13 @@ pub fn read(path: &Path) -> Result<Keypair, String> {
 }
 
 pub fn write(path: &Path, key: &Keypair) -> Result<(), String> {
+    write_secret(path, &serde_json::to_string(&key.to_bytes().to_vec()).expect("bytes encode"))
+}
+
+fn write_secret(path: &Path, json: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let json = serde_json::to_string(&key.to_bytes().to_vec()).expect("bytes encode");
     std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     {
@@ -24,6 +30,34 @@ pub fn write(path: &Path, key: &Keypair) -> Result<(), String> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Where the ML-DSA-65 seed of the key at `path` lives: `x.json` → `x.pq.json`.
+pub fn pq_path(path: &Path) -> std::path::PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{stem}.pq.json"))
+}
+
+/// The post-quantum key paired with the key file at `path`, if one was created.
+pub fn read_pq(path: &Path) -> Result<Option<PqKeypair>, String> {
+    let p = pq_path(path);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let seed: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+    let seed: [u8; 32] = seed.try_into().map_err(|_| format!("{}: expected a 32-byte ML-DSA seed", p.display()))?;
+    Ok(Some(PqKeypair::from_seed(seed)))
+}
+
+/// Writes the ML-DSA seed beside the key file at `path` (owner-only, like the key itself).
+pub fn write_pq(path: &Path, key: &PqKeypair) -> Result<(), String> {
+    write_secret(&pq_path(path), &serde_json::to_string(&key.seed().to_vec()).expect("bytes encode"))
+}
+
+/// A key file and its post-quantum companion: the signing identity of a node or a bridge.
+pub fn read_identity(path: &Path) -> Result<Identity, String> {
+    Ok(Identity::new(read(path)?, read_pq(path)?))
 }
 
 /// Parses a BTCf amount written in decimal (`"0.5"`, `"12"`, `"0.00000001"`) into fsat, exactly.
@@ -67,6 +101,12 @@ mod tests {
         let p = std::env::temp_dir().join(format!("btcf-key-{}.json", std::process::id()));
         write(&p, &k).unwrap();
         assert_eq!(read(&p).unwrap().to_bytes(), k.to_bytes());
+        assert!(read_pq(&p).unwrap().is_none());
+        let pq = PqKeypair::from_seed([8; 32]);
+        write_pq(&p, &pq).unwrap();
+        assert!(pq_path(&p).to_string_lossy().ends_with(".pq.json"));
+        assert_eq!(read_identity(&p).unwrap().pq.unwrap().public_key(), pq.public_key());
+        let _ = std::fs::remove_file(pq_path(&p));
         let _ = std::fs::remove_file(p);
     }
 }

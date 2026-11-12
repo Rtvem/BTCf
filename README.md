@@ -48,6 +48,17 @@ la mise est rendue s'il s'arrête (`btcf leave`). Six mois sans rôle, puis six 
 Après un an, et seulement avec au moins 95 % de vérifications justes sur au moins 20, il donne sa clé Bitcoin
 (`btcf declare-signer`) et entre dans l'ensemble qui vote les blocs et les envois. La clé n'est pas demandée avant.
 
+**Résistance quantique.** Les signatures de la chaîne sont hybrides : ed25519 et ML-DSA-65 (NIST FIPS 204). Les
+validateurs ont chacun une clé ML-DSA indépendante dès la genèse ; propositions, votes, certificats de bloc et
+attestations des ponts portent les deux signatures. Un compte enregistre la sienne avec `btcf pq-register` ; ensuite
+ed25519 seul ne signe plus pour lui. Un candidat validateur doit l'avoir fait avant `join`. Bitcoin, lui, n'a pas
+encore de signature post-quantique : la caisse reste un multisig secp256k1 (voir `docs/THREAT_MODEL.md`).
+
+**Blocs.** Finalité BFT en un bloc. Une hauteur ne démarre que s'il y a des transactions (sinon un bloc vide par
+minute, pour montrer que le réseau vit) : une chaîne inactive ne grossit presque pas. Mesure locale (4 nœuds sur une
+même machine de 6 Go, transferts ed25519) : 4 000 transferts finalisés en 3,1 s, environ 1 300 tx/s
+(`cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`).
+
 **Réseau local** (WSL/Linux) : `scripts/localnet.sh start` lance 4 validateurs, un `bitcoind` regtest isolé, un pont
 par validateur et l'interface sur <http://127.0.0.1:8899/>. `scripts/btc-regtest.sh` joue le portefeuille Bitcoin de
 test (envoi d'une émission, minage).
@@ -60,7 +71,8 @@ test (envoi d'une émission, minage).
 | `docs/THREAT_MODEL.md` | modèle de menaces et limites |
 | `crates/btcf-core` | moteur monétaire `no_std`, sans dépendance, entiers vérifiés uniquement |
 | `crates/btcf-chain` | banque : fédération, quorum, points, rachats, tickets de sortie, candidats validateurs, dépôts crédités |
-| `crates/btcf-runtime` | exécution des transactions au format Solana : BTCf/sBTCf, banque, frais en BTCf, attestations |
+| `crates/btcf-runtime` | exécution des transactions au format Solana : BTCf/sBTCf, banque, frais en BTCf, attestations, signatures ML-DSA |
+| `crates/btcf-pq-wasm` | ML-DSA-65 en WebAssembly pour le portefeuille web : le même code que la chaîne |
 | `crates/btcf-node` | nœud validateur : consensus BFT (Tendermint), réseau, journal des blocs, JSON-RPC, CLI `btcf` |
 | `crates/btcf-bitcoin` | Bitcoin : adresse de la caisse, lecture des émissions `OP_RETURN`, réorganisations, PSBT multisig |
 | `crates/btcf-bridge` | pont d'un validateur : attestations d'émission, cosignature et attestation des paiements |

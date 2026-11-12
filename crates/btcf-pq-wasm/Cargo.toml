@@ -1,0 +1,14 @@
+[package]
+name = "btcf-pq-wasm"
+description = "ML-DSA-65 (FIPS 204) for the BTCf web wallet, as WebAssembly: the same implementation as the chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No `default-rng`: the randomness of hedged signatures comes from the caller (WebCrypto).
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }

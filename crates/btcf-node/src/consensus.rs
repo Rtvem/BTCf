@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use btcf_runtime::{Hash, Keypair, Pubkey, Signer};
+use btcf_runtime::{Hash, Pubkey};
 
-use crate::types::{Block, Certificate, Message, Proposal, Vote, VoteKind};
+use crate::types::{Block, Certificate, Identity, Message, PqKeys, Precommit, Proposal, Vote, VoteKind};
 
 /// What consensus needs from the application.
 pub trait App {
@@ -68,9 +68,11 @@ const MAX_BUFFERED: usize = 10_000;
 
 pub struct Consensus {
     chain: Hash,
-    key: Keypair,
+    key: Identity,
     timeouts: Timeouts,
     validators: Vec<Pubkey>,
+    /// The validators' registered ML-DSA keys: their votes must carry both signatures.
+    pq_keys: PqKeys,
     height: u64,
     round: u32,
     step: Step,
@@ -89,13 +91,15 @@ pub struct Consensus {
 }
 
 impl Consensus {
-    /// Starts at `height` with the validator set in force for it (sorted, deduplicated by the caller).
-    pub fn new(chain: Hash, key: Keypair, validators: Vec<Pubkey>, height: u64, timeouts: Timeouts) -> Self {
+    /// Starts at `height` with the validator set in force for it (sorted, deduplicated by the caller)
+    /// and the post-quantum keys registered on chain.
+    pub fn new(chain: Hash, key: Identity, validators: Vec<Pubkey>, pq_keys: PqKeys, height: u64, timeouts: Timeouts) -> Self {
         Self {
             chain,
             key,
             timeouts,
             validators,
+            pq_keys,
             height,
             round: 0,
             step: Step::Propose,
@@ -109,6 +113,14 @@ impl Consensus {
             future: Vec::new(),
             own: Vec::new(),
         }
+    }
+
+    /// At rest after `decided_height`: nothing runs until [`Consensus::next_height`]; messages for
+    /// the following height are buffered meanwhile (the node starts a height only when there is work).
+    pub fn idle(chain: Hash, key: Identity, validators: Vec<Pubkey>, pq_keys: PqKeys, decided_height: u64, timeouts: Timeouts) -> Self {
+        let mut c = Self::new(chain, key, validators, pq_keys, decided_height, timeouts);
+        c.decided = true;
+        c
     }
 
     pub fn height(&self) -> u64 {
@@ -159,9 +171,9 @@ impl Consensus {
 
     /// Moves to `height` (after a decision has been applied) with its validator set, replays the
     /// messages buffered for it and starts round 0.
-    pub fn next_height(&mut self, height: u64, validators: Vec<Pubkey>, app: &mut dyn App) -> Vec<Output> {
+    pub fn next_height(&mut self, height: u64, validators: Vec<Pubkey>, pq_keys: PqKeys, app: &mut dyn App) -> Vec<Output> {
         let buffered = std::mem::take(&mut self.future);
-        *self = Self::new(self.chain, self.key.insecure_clone(), validators, height, self.timeouts);
+        *self = Self::new(self.chain, self.key.duplicate(), validators, pq_keys, height, self.timeouts);
         let mut out = self.start(app);
         for m in buffered {
             out.extend(self.on_message(m, app));
@@ -188,7 +200,7 @@ impl Consensus {
         }
         let stored = match msg {
             Message::Proposal(p) => {
-                let ok = p.proposer == self.proposer(p.height, p.round) && !self.proposals.contains_key(&p.round) && p.verify();
+                let ok = p.proposer == self.proposer(p.height, p.round) && !self.proposals.contains_key(&p.round) && p.verify(&self.pq_keys);
                 if ok {
                     self.proposals.insert(p.round, *p);
                 }
@@ -196,7 +208,7 @@ impl Consensus {
             }
             Message::Vote(v) => {
                 let seen = self.votes.get(&(v.round, v.kind)).is_some_and(|m| m.contains_key(&v.validator));
-                let ok = !seen && self.validators.contains(&v.validator) && v.verify();
+                let ok = !seen && self.validators.contains(&v.validator) && v.verify(&self.pq_keys);
                 if ok {
                     self.votes.entry((v.round, v.kind)).or_default().insert(v.validator, v);
                 }
@@ -319,7 +331,7 @@ impl Consensus {
                 let votes = self.votes[&(r, VoteKind::Precommit)]
                     .values()
                     .filter(|v| v.block == Some(id))
-                    .map(|v| (v.validator, v.signature))
+                    .map(|v| Precommit { validator: v.validator, signature: v.signature, pq_signature: v.pq_signature.clone() })
                     .collect();
                 self.decided = true;
                 let certificate = Certificate { height: self.height, round: r, block: id, votes };

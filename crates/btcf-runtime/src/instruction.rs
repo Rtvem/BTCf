@@ -65,6 +65,10 @@ pub enum BankInstruction {
     Check { hash: [u8; 32] },
     /// Stop validating and unlock the bond. Accounts: `[account (signer, writable)]`.
     Leave,
+    /// Protect the account with an ML-DSA-65 public key (1952 bytes): from then on it signs with
+    /// ed25519 and ML-DSA. The same transaction must carry a signature made by that key
+    /// (proof of possession). Accounts: `[account (signer)]`.
+    RegisterPqKey { key: Vec<u8> },
 }
 
 impl BankInstruction {
@@ -176,6 +180,10 @@ pub fn attest_deposit(recipient: &Pubkey, txid: [u8; 32], vout: u32, sats: u64, 
         BankInstruction::AttestDeposit { txid, vout, sats },
         vec![AccountMeta::new(*recipient, false), AccountMeta::new_readonly(*validator, true)],
     )
+}
+
+pub fn register_pq_key(account: &Pubkey, key: &[u8]) -> Instruction {
+    bank(BankInstruction::RegisterPqKey { key: key.to_vec() }, vec![AccountMeta::new_readonly(*account, true)])
 }
 
 pub fn join(account: &Pubkey) -> Instruction {

@@ -12,8 +12,10 @@
 #![forbid(unsafe_code)]
 
 pub mod instruction;
+pub mod pq;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use btcf_chain::{Bank, OutPoint};
 use btcf_core::Params;
@@ -27,8 +29,9 @@ pub use solana_signature::Signature;
 pub use solana_signer::Signer;
 pub use solana_transaction::Transaction;
 
-/// Largest serialized transaction accepted (Solana's packet payload).
-pub const MAX_TX_SIZE: usize = 1232;
+/// Largest serialized transaction accepted. Solana's packet payload is 1232 bytes; BTCf allows
+/// more so that a transaction can carry ML-DSA signatures (3309 bytes each) and keys (1952 bytes).
+pub const MAX_TX_SIZE: usize = 12 * 1024;
 /// A transaction must reference one of the last `MAX_RECENT_BLOCKHASHES` block hashes.
 pub const MAX_RECENT_BLOCKHASHES: usize = 150;
 /// Longest Bitcoin output script a redemption may designate.
@@ -66,6 +69,48 @@ pub struct Genesis {
     pub validators: Vec<Pubkey>,
     /// Network fee, in fsat per signature, paid by the fee payer (first signer).
     pub fee_per_signature: u64,
+    /// ML-DSA-65 public keys registered from the start (the genesis validators'), hex in JSON.
+    #[serde(default, with = "hex_keys")]
+    pub pq_keys: Vec<(Pubkey, Vec<u8>)>,
+}
+
+mod hex_keys {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use solana_pubkey::Pubkey;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    pub fn serialize<S: Serializer>(keys: &[(Pubkey, Vec<u8>)], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            keys.iter().map(|(k, v)| (k.to_string(), hex(v))).collect::<Vec<_>>().serialize(s)
+        } else {
+            keys.serialize(s)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(Pubkey, Vec<u8>)>, D::Error> {
+        use serde::de::Error;
+        if d.is_human_readable() {
+            let raw = Vec::<(String, String)>::deserialize(d)?;
+            raw.into_iter()
+                .map(|(k, v)| {
+                    let key = k.parse::<Pubkey>().map_err(D::Error::custom)?;
+                    if v.len() % 2 != 0 {
+                        return Err(D::Error::custom("odd hex length"));
+                    }
+                    let bytes = (0..v.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&v[i..i + 2], 16).map_err(D::Error::custom))
+                        .collect::<Result<Vec<u8>, _>>()?;
+                    Ok((key, bytes))
+                })
+                .collect()
+        } else {
+            Vec::<(Pubkey, Vec<u8>)>::deserialize(d)
+        }
+    }
 }
 
 /// Serializable mirror of [`btcf_core::Params`].
@@ -132,6 +177,10 @@ pub enum TxError {
     /// Signature count, account indices or header inconsistent with the message.
     Malformed,
     InvalidSignature,
+    /// A signer with a registered ML-DSA key did not include a valid ML-DSA signature.
+    MissingPqSignature,
+    /// Not a well-formed ML-DSA-65 public key, or registered twice.
+    InvalidPqKey,
     BlockhashNotFound,
     AlreadyProcessed,
     /// Only the built-in token and bank programs exist.
@@ -182,6 +231,8 @@ pub struct Runtime {
     ticket_owners: BTreeMap<u64, Pubkey>,
     /// Individual attestations not yet at quorum, with the validators that made them.
     attestations: BTreeMap<Attestation, BTreeSet<Pubkey>>,
+    /// Registered ML-DSA-65 public keys: such an account only signs with ed25519 *and* ML-DSA.
+    pq_keys: BTreeMap<Pubkey, Arc<[u8]>>,
     /// Recent block hashes, oldest first, with the signatures processed under each.
     recent: VecDeque<(Hash, Vec<Signature>)>,
     slot: u64,
@@ -263,7 +314,14 @@ impl Runtime {
     pub fn new(genesis: &Genesis) -> Result<Self, TxError> {
         let bank = Bank::new(genesis.genesis_ts, genesis.params.into(), &genesis.validators)?;
         let genesis_hash = genesis.hash();
+        let mut pq_keys = BTreeMap::new();
+        for (who, key) in &genesis.pq_keys {
+            if !pq::is_valid_public_key(key) || pq_keys.insert(*who, Arc::from(key.as_slice())).is_some() {
+                return Err(TxError::InvalidPqKey);
+            }
+        }
         Ok(Self {
+            pq_keys,
             genesis_hash,
             fee_per_signature: genesis.fee_per_signature,
             bank,
@@ -286,6 +344,15 @@ impl Runtime {
 
     pub fn bank(&self) -> &Bank<Pubkey> {
         &self.bank
+    }
+
+    /// The ML-DSA-65 public key `who` registered, if any.
+    pub fn pq_key(&self, who: &Pubkey) -> Option<&[u8]> {
+        self.pq_keys.get(who).map(|k| &k[..])
+    }
+
+    pub fn pq_keys(&self) -> &BTreeMap<Pubkey, Arc<[u8]>> {
+        &self.pq_keys
     }
 
     pub fn account(&self, key: &Pubkey) -> Account {
@@ -329,12 +396,69 @@ impl Runtime {
         self.timestamp
     }
 
-    /// Network fee a transaction will pay (0 for federation/system transactions).
+    /// Network fee a transaction will pay (0 for federation/system transactions): per ed25519 and
+    /// per ML-DSA signature.
     pub fn fee_for(&self, tx: &Transaction) -> u64 {
         match decode(tx) {
             Ok(ixs) if is_system(&ixs) => 0,
-            _ => self.fee_per_signature.saturating_mul(tx.signatures.len() as u64),
+            Ok(ixs) => {
+                let pq = ixs.iter().filter(|d| matches!(d, Decoded::Pq)).count();
+                self.fee_per_signature.saturating_mul((tx.message.header.num_required_signatures as usize + pq) as u64)
+            }
+            Err(_) => self.fee_per_signature.saturating_mul(tx.signatures.len() as u64),
         }
+    }
+
+    /// Hybrid authentication: every signer with a registered ML-DSA key, and every account
+    /// registering one, must be covered by a valid ML-DSA signature in a [`pq::PQ_PROGRAM`]
+    /// instruction. Returns the number of ML-DSA signatures (each is charged like a signature).
+    fn verify_pq(&self, tx: &Transaction, decoded: &[Decoded], num_signers: usize) -> Result<usize, TxError> {
+        let keys = &tx.message.account_keys;
+        let mut sigs: BTreeMap<Pubkey, Vec<&[u8]>> = BTreeMap::new();
+        let mut count = 0;
+        for (ix, d) in tx.message.instructions.iter().zip(decoded) {
+            if !matches!(d, Decoded::Pq) {
+                continue;
+            }
+            let [signer] = ix.accounts[..] else { return Err(TxError::InvalidAccounts) };
+            if signer as usize >= num_signers {
+                return Err(TxError::MissingSigner);
+            }
+            if ix.data.len() != pq::SIGNATURE_LEN {
+                return Err(TxError::InvalidInstructionData);
+            }
+            sigs.entry(keys[signer as usize]).or_default().push(&ix.data);
+            count += 1;
+        }
+        if count == 0 && !self.signers_need_pq(keys, num_signers) && !decoded.iter().any(|d| matches!(d, Decoded::Bank(BankInstruction::RegisterPqKey { .. }))) {
+            return Ok(0);
+        }
+        let payload = pq::signing_payload(&tx.message);
+        let signed_by = |who: &Pubkey, key: &[u8]| sigs.get(who).is_some_and(|s| s.iter().any(|sig| pq::verify(key, &payload, sig)));
+        for who in &keys[..num_signers] {
+            if let Some(key) = self.pq_keys.get(who) {
+                if !signed_by(who, key) {
+                    return Err(TxError::MissingPqSignature);
+                }
+            }
+        }
+        // Proof of possession: a new key is registered only with a signature made by that key.
+        for (ix, d) in tx.message.instructions.iter().zip(decoded) {
+            if let Decoded::Bank(BankInstruction::RegisterPqKey { key }) = d {
+                let who = ix.accounts.first().and_then(|i| keys.get(*i as usize)).ok_or(TxError::InvalidAccounts)?;
+                if !pq::is_valid_public_key(key) {
+                    return Err(TxError::InvalidPqKey);
+                }
+                if !signed_by(who, key) {
+                    return Err(TxError::MissingPqSignature);
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn signers_need_pq(&self, keys: &[Pubkey], num_signers: usize) -> bool {
+        !self.pq_keys.is_empty() && keys[..num_signers].iter().any(|k| self.pq_keys.contains_key(k))
     }
 
     // ---------------------------------------------------------------- execution
@@ -361,7 +485,7 @@ impl Runtime {
         }
         for ix in &tx.message.instructions {
             let program = keys.get(ix.program_id_index as usize).ok_or(TxError::Malformed)?;
-            if *program != TOKEN_PROGRAM && *program != BANK_PROGRAM {
+            if *program != TOKEN_PROGRAM && *program != BANK_PROGRAM && *program != pq::PQ_PROGRAM {
                 return Err(TxError::UnknownProgram);
             }
             if ix.accounts.iter().any(|a| *a as usize >= keys.len()) {
@@ -372,6 +496,7 @@ impl Runtime {
         if tx.verify().is_err() {
             return Err(TxError::InvalidSignature);
         }
+        let pq_signatures = self.verify_pq(tx, &decoded, num_signers)?;
         let signature = tx.signatures[0];
         let recent = self
             .recent
@@ -389,7 +514,7 @@ impl Runtime {
             num_readonly_unsigned: header.num_readonly_unsigned_accounts as usize,
         };
         let system = is_system(&decoded);
-        let fee = if system { 0 } else { self.fee_per_signature.saturating_mul(num_signers as u64) };
+        let fee = if system { 0 } else { self.fee_per_signature.saturating_mul((num_signers + pq_signatures) as u64) };
 
         let mut next = self.clone_for_tx();
         if fee > 0 {
@@ -475,6 +600,7 @@ impl Runtime {
                 self.debit(&from, 0, *amount)?;
                 self.credit(&to, 0, *amount)?;
             }
+            Decoded::Pq => {}
             Decoded::Bank(b) => match b {
                 BankInstruction::Deposit { txid, vout, sats } => {
                     let recipient = ix.writable(0)?;
@@ -562,9 +688,20 @@ impl Runtime {
                     self.credit(&validator, amount, 0)?;
                     logs.push(format!("validator rewards claimed: {amount} fsat"));
                 }
+                BankInstruction::RegisterPqKey { key } => {
+                    // Possession of the key was proven before execution (`verify_pq`).
+                    ix.expect_len(1)?;
+                    let who = ix.signer(0)?;
+                    self.pq_keys.insert(who, Arc::from(key.as_slice()));
+                    logs.push(format!("{who} is protected by ML-DSA-65: ed25519 alone no longer signs for it"));
+                }
                 BankInstruction::Join => {
                     ix.expect_len(1)?;
                     let who = ix.writable_signer(0)?;
+                    // A validator signs blocks and Bitcoin payments: it must be quantum-resistant.
+                    if !self.pq_keys.contains_key(&who) {
+                        return Err(TxError::MissingPqSignature);
+                    }
                     let held = self.bonds.get(&who).copied().unwrap_or(0);
                     let free = self.account(&who).btcf.saturating_sub(held);
                     let quote = self.bank.ledger();
@@ -748,6 +885,7 @@ impl Runtime {
             v
         }));
         section(&mut h, b"bonds", self.bonds.iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
+        section(&mut h, b"pq-keys", self.pq_keys.iter().map(|(k, key)| [k.as_ref(), Sha256::digest(key).as_slice()].concat()));
         section(&mut h, b"balances", self.bank.validator_balances().iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"tickets", self.bank.tickets().iter().map(|(id, t)| {
             [id.to_le_bytes(), t.assets.to_le_bytes(), t.unlock_ts.to_le_bytes()].concat()
@@ -801,6 +939,8 @@ pub fn txid_hex(txid: &[u8; 32]) -> String {
 enum Decoded {
     Token(TokenInstruction),
     Bank(BankInstruction),
+    /// An ML-DSA signature, checked before execution ([`Runtime::verify_pq`]); a no-op when run.
+    Pq,
 }
 
 fn decode(tx: &Transaction) -> Result<Vec<Decoded>, TxError> {
@@ -815,6 +955,8 @@ fn decode(tx: &Transaction) -> Result<Vec<Decoded>, TxError> {
                 Ok(Decoded::Token(bincode::deserialize(&ix.data).map_err(bad)?))
             } else if *program == BANK_PROGRAM {
                 Ok(Decoded::Bank(bincode::deserialize(&ix.data).map_err(bad)?))
+            } else if *program == pq::PQ_PROGRAM {
+                Ok(Decoded::Pq)
             } else {
                 Err(TxError::UnknownProgram)
             }
@@ -823,6 +965,9 @@ fn decode(tx: &Transaction) -> Result<Vec<Decoded>, TxError> {
 }
 
 /// A transaction is a system one when all its instructions are, and it has at least one.
+/// Federation/system transactions are free: every instruction is a system bank instruction (or the
+/// ML-DSA signature of its signer), and there is at least one bank instruction.
 fn is_system(ixs: &[Decoded]) -> bool {
-    !ixs.is_empty() && ixs.iter().all(|d| matches!(d, Decoded::Bank(b) if b.is_system()))
+    ixs.iter().any(|d| matches!(d, Decoded::Bank(_)))
+        && ixs.iter().all(|d| matches!(d, Decoded::Pq) || matches!(d, Decoded::Bank(b) if b.is_system()))
 }

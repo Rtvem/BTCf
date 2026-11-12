@@ -1,8 +1,55 @@
-//! Blocks, votes, proposals and commit certificates, with their ed25519 signatures.
+//! Blocks, votes, proposals and commit certificates, with their signatures: ed25519, plus ML-DSA-65
+//! (FIPS 204) for every validator that has registered a post-quantum key — hybrid, so forging a
+//! vote needs to break both schemes.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use btcf_runtime::pq::{self, PqKeypair};
 use btcf_runtime::{Hash, Keypair, Pubkey, Signature, Signer, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Registered ML-DSA-65 public keys, by account (the runtime's `pq_keys`).
+pub type PqKeys = BTreeMap<Pubkey, Arc<[u8]>>;
+
+/// FIPS 204 context of consensus signatures, distinct from the transactions' one.
+const CONSENSUS_CONTEXT: &[u8] = b"btcf-consensus-mldsa65-v1";
+
+/// A validator's signing keys: ed25519 and, once it has one, its ML-DSA-65 key.
+pub struct Identity {
+    pub key: Keypair,
+    pub pq: Option<Arc<PqKeypair>>,
+}
+
+impl Identity {
+    pub fn new(key: Keypair, pq: Option<PqKeypair>) -> Self {
+        Self { key, pq: pq.map(Arc::new) }
+    }
+
+    pub fn pubkey(&self) -> Pubkey {
+        self.key.pubkey()
+    }
+
+    pub fn duplicate(&self) -> Self {
+        Self { key: self.key.insecure_clone(), pq: self.pq.clone() }
+    }
+
+    fn sign(&self, msg: &[u8]) -> (Signature, Vec<u8>) {
+        (self.key.sign_message(msg), self.pq.as_ref().map_or_else(Vec::new, |k| k.sign_in(CONSENSUS_CONTEXT, msg)))
+    }
+}
+
+impl From<Keypair> for Identity {
+    fn from(key: Keypair) -> Self {
+        Self { key, pq: None }
+    }
+}
+
+/// Both signatures of `who` over `msg`: ed25519 always, ML-DSA if `who` has a registered key.
+fn hybrid_ok(who: &Pubkey, msg: &[u8], signature: &Signature, pq_signature: &[u8], pq_keys: &PqKeys) -> bool {
+    signature.verify(who.as_ref(), msg) && pq_keys.get(who).is_none_or(|k| pq::verify_in(CONSENSUS_CONTEXT, k, msg, pq_signature))
+}
 
 fn sha256(parts: &[&[u8]]) -> Hash {
     let mut h = Sha256::new();
@@ -71,6 +118,8 @@ pub struct Vote {
     pub block: Option<Hash>,
     pub validator: Pubkey,
     pub signature: Signature,
+    /// ML-DSA-65 signature of the same payload; empty for a validator without a registered key.
+    pub pq_signature: Vec<u8>,
 }
 
 impl Vote {
@@ -78,14 +127,14 @@ impl Vote {
         encode(&(b"btcf-vote-v1", chain, kind, height, round, block))
     }
 
-    pub fn new(key: &Keypair, chain: Hash, kind: VoteKind, height: u64, round: u32, block: Option<Hash>) -> Self {
-        let signature = key.sign_message(&Self::payload(&chain, kind, height, round, &block));
-        Self { chain, kind, height, round, block, validator: key.pubkey(), signature }
+    pub fn new(id: &Identity, chain: Hash, kind: VoteKind, height: u64, round: u32, block: Option<Hash>) -> Self {
+        let (signature, pq_signature) = id.sign(&Self::payload(&chain, kind, height, round, &block));
+        Self { chain, kind, height, round, block, validator: id.pubkey(), signature, pq_signature }
     }
 
-    pub fn verify(&self) -> bool {
+    pub fn verify(&self, pq_keys: &PqKeys) -> bool {
         let msg = Self::payload(&self.chain, self.kind, self.height, self.round, &self.block);
-        self.signature.verify(self.validator.as_ref(), &msg)
+        hybrid_ok(&self.validator, &msg, &self.signature, &self.pq_signature, pq_keys)
     }
 }
 
@@ -100,6 +149,7 @@ pub struct Proposal {
     pub block: Block,
     pub proposer: Pubkey,
     pub signature: Signature,
+    pub pq_signature: Vec<u8>,
 }
 
 impl Proposal {
@@ -107,15 +157,23 @@ impl Proposal {
         encode(&(b"btcf-proposal-v1", chain, height, round, valid_round, block))
     }
 
-    pub fn new(key: &Keypair, chain: Hash, height: u64, round: u32, valid_round: Option<u32>, block: Block) -> Self {
-        let signature = key.sign_message(&Self::payload(&chain, height, round, valid_round, &block.hash()));
-        Self { chain, height, round, valid_round, block, proposer: key.pubkey(), signature }
+    pub fn new(id: &Identity, chain: Hash, height: u64, round: u32, valid_round: Option<u32>, block: Block) -> Self {
+        let (signature, pq_signature) = id.sign(&Self::payload(&chain, height, round, valid_round, &block.hash()));
+        Self { chain, height, round, valid_round, block, proposer: id.pubkey(), signature, pq_signature }
     }
 
-    pub fn verify(&self) -> bool {
+    pub fn verify(&self, pq_keys: &PqKeys) -> bool {
         let msg = Self::payload(&self.chain, self.height, self.round, self.valid_round, &self.block.hash());
-        self.signature.verify(self.proposer.as_ref(), &msg)
+        hybrid_ok(&self.proposer, &msg, &self.signature, &self.pq_signature, pq_keys)
     }
+}
+
+/// One precommit inside a certificate: the validator and its two signatures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Precommit {
+    pub validator: Pubkey,
+    pub signature: Signature,
+    pub pq_signature: Vec<u8>,
 }
 
 /// Precommits of a quorum for one block: proof that the block is final.
@@ -124,29 +182,77 @@ pub struct Certificate {
     pub height: u64,
     pub round: u32,
     pub block: Hash,
-    pub votes: Vec<(Pubkey, Signature)>,
+    pub votes: Vec<Precommit>,
 }
 
 impl Certificate {
-    /// Checks `q = floor(2n/3)+1` distinct valid precommits from `validators` for this block.
-    pub fn verify(&self, chain: &Hash, validators: &[Pubkey]) -> bool {
+    /// Checks `q = floor(2n/3)+1` distinct valid precommits from `validators` for this block, each
+    /// with an ML-DSA signature too when the validator has a registered key.
+    pub fn verify(&self, chain: &Hash, validators: &[Pubkey], pq_keys: &PqKeys) -> bool {
         let n = validators.len();
         if n == 0 {
             return false;
         }
         let q = 2 * n / 3 + 1;
+        let msg = Vote::payload(chain, VoteKind::Precommit, self.height, self.round, &Some(self.block));
         let mut seen: Vec<Pubkey> = Vec::new();
-        for (v, sig) in &self.votes {
-            if !validators.contains(v) || seen.contains(v) {
+        for p in &self.votes {
+            if !validators.contains(&p.validator) || seen.contains(&p.validator) {
                 return false;
             }
-            let msg = Vote::payload(chain, VoteKind::Precommit, self.height, self.round, &Some(self.block));
-            if !sig.verify(v.as_ref(), &msg) {
+            if !hybrid_ok(&p.validator, &msg, &p.signature, &p.pq_signature, pq_keys) {
                 return false;
             }
-            seen.push(*v);
+            seen.push(p.validator);
         }
         seen.len() >= q
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_post_quantum_key_makes_votes_hybrid() {
+        let chain = Hash::new_from_array([1; 32]);
+        let pq_key = PqKeypair::from_seed([9; 32]);
+        let mut keys = PqKeys::new();
+        let id = Identity::new(Keypair::new_from_array([3; 32]), Some(PqKeypair::from_seed([9; 32])));
+        keys.insert(id.pubkey(), Arc::from(&pq_key.public_key()[..]));
+        let block = Some(Hash::new_from_array([2; 32]));
+
+        let v = Vote::new(&id, chain, VoteKind::Precommit, 5, 0, block);
+        assert!(v.verify(&keys));
+        // Ed25519 alone (an attacker who broke it, or a stripped message) is not enough.
+        let classical = Vote::new(&Identity::from(id.key.insecure_clone()), chain, VoteKind::Precommit, 5, 0, block);
+        assert!(classical.verify(&PqKeys::new()) && !classical.verify(&keys));
+        let mut moved = v.clone();
+        moved.round = 1;
+        assert!(!moved.verify(&keys), "the ML-DSA signature covers the vote too");
+        let mut swapped = v.clone();
+        swapped.pq_signature = Vote::new(&id, chain, VoteKind::Prevote, 5, 0, block).pq_signature;
+        assert!(!swapped.verify(&keys));
+
+        let cert = |votes: Vec<&Vote>| Certificate {
+            height: 5,
+            round: 0,
+            block: block.unwrap(),
+            votes: votes.into_iter().map(|v| Precommit { validator: v.validator, signature: v.signature, pq_signature: v.pq_signature.clone() }).collect(),
+        };
+        let validators = [id.pubkey()];
+        assert!(cert(vec![&v]).verify(&chain, &validators, &keys));
+        assert!(!cert(vec![&classical]).verify(&chain, &validators, &keys));
+        assert!(!cert(vec![&v, &v]).verify(&chain, &validators, &keys), "no duplicate voter");
+
+        let p = Proposal::new(&id, chain, 5, 0, None, Block {
+            header: BlockHeader { height: 5, parent: Hash::default(), timestamp: 0, producer: id.pubkey(), tx_root: Block::tx_root(&[]), state_hash: Hash::default() },
+            txs: vec![],
+        });
+        assert!(p.verify(&keys));
+        let mut stripped = p.clone();
+        stripped.pq_signature.clear();
+        assert!(!stripped.verify(&keys));
     }
 }
 

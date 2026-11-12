@@ -6,8 +6,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
 use btcf_node::consensus::{App, Consensus, Output, Timeout, Timeouts};
-use btcf_node::types::{Block, BlockHeader, Certificate, Message, Proposal, Vote};
-use btcf_runtime::{Hash, Keypair, Pubkey, Signer};
+use btcf_node::types::{Block, BlockHeader, Certificate, Identity, Message, PqKeys, Proposal, Vote};
+use btcf_runtime::pq::PqKeypair;
+use btcf_runtime::{Hash, Keypair, Pubkey};
 
 const CHAIN: Hash = Hash::new_from_array([9; 32]);
 
@@ -73,8 +74,10 @@ enum Event {
 }
 
 struct Net {
-    keys: Vec<Keypair>,
+    /// Identities: ed25519, plus ML-DSA-65 in hybrid runs.
+    ids: Vec<Identity>,
     validators: Vec<Pubkey>,
+    pq: PqKeys,
     nodes: Vec<Consensus>,
     apps: Vec<TestApp>,
     behaviour: Vec<Behaviour>,
@@ -90,19 +93,22 @@ struct Net {
 }
 
 impl Net {
-    fn new(n: usize, seed: u64, behaviour: Vec<Behaviour>) -> Self {
-        let keys: Vec<Keypair> = (0..n).map(|i| Keypair::new_from_array([i as u8 + 1; 32])).collect();
-        let mut validators: Vec<Pubkey> = keys.iter().map(|k| k.pubkey()).collect();
+    /// `hybrid`: the validators also sign with ML-DSA-65 (slower: the simulations are bound by
+    /// signature costs, so only some runs use it).
+    fn new(n: usize, seed: u64, behaviour: Vec<Behaviour>, hybrid: bool) -> Self {
+        let ids: Vec<Identity> = (0..n)
+            .map(|i| Identity::new(Keypair::new_from_array([i as u8 + 1; 32]), hybrid.then(|| PqKeypair::from_seed([i as u8 + 101; 32]))))
+            .collect();
+        let pq: PqKeys = ids.iter().filter_map(|id| Some((id.pubkey(), id.pq.as_ref()?.public_key()[..].into()))).collect();
+        let mut validators: Vec<Pubkey> = ids.iter().map(|k| k.pubkey()).collect();
         validators.sort();
         let timeouts = Timeouts { propose: (300, 100), prevote: (100, 50), precommit: (100, 50), rebroadcast: 400 };
-        let nodes = keys
-            .iter()
-            .map(|k| Consensus::new(CHAIN, k.insecure_clone(), validators.clone(), 1, timeouts))
-            .collect();
-        let apps = keys.iter().map(|k| TestApp { me: k.pubkey(), chain: vec![], certs: vec![], last_sync: 0 }).collect();
+        let nodes = ids.iter().map(|k| Consensus::new(CHAIN, k.duplicate(), validators.clone(), pq.clone(), 1, timeouts)).collect();
+        let apps = ids.iter().map(|k| TestApp { me: k.pubkey(), chain: vec![], certs: vec![], last_sync: 0 }).collect();
         Self {
-            keys,
+            ids,
             validators,
+            pq,
             nodes,
             apps,
             behaviour,
@@ -153,7 +159,7 @@ impl Net {
     }
 
     fn equivocate(&mut self, from: usize, msg: Message) {
-        let key = self.keys[from].insecure_clone();
+        let key = self.ids[from].duplicate();
         let other = match &msg {
             Message::Vote(v) => {
                 let fake = match v.block {
@@ -183,7 +189,7 @@ impl Net {
                     self.push(self.now + after_ms, Event::Timeout { node, timeout, height, round })
                 }
                 Output::Decide { block, certificate } => {
-                    assert!(certificate.verify(&CHAIN, &self.validators), "invalid certificate");
+                    assert!(certificate.verify(&CHAIN, &self.validators, &self.pq), "invalid certificate");
                     assert_eq!(certificate.block, block.hash());
                     self.commit(node, block, certificate);
                 }
@@ -196,7 +202,7 @@ impl Net {
         self.apps[node].certs.push(cert);
         let height = self.apps[node].chain.len() as u64 + 1;
         let vals = self.validators.clone();
-        let outs = self.nodes[node].next_height(height, vals, &mut self.apps[node]);
+        let outs = self.nodes[node].next_height(height, vals, self.pq.clone(), &mut self.apps[node]);
         self.handle(node, outs);
     }
 
@@ -205,7 +211,7 @@ impl Net {
         let height = self.apps[node].chain.len() as u64 + 1;
         if block.header.height == height
             && cert.block == block.hash()
-            && cert.verify(&CHAIN, &self.validators)
+            && cert.verify(&CHAIN, &self.validators, &self.pq)
             && self.apps[node].validate(height, &block)
         {
             self.commit(node, block, cert);
@@ -308,7 +314,7 @@ fn all(n: usize, b: Behaviour) -> Vec<Behaviour> {
 #[test]
 fn four_honest_validators_decide_the_same_chain() {
     for seed in 1..=10 {
-        let mut net = Net::new(4, seed, all(4, Behaviour::Honest));
+        let mut net = Net::new(4, seed, all(4, Behaviour::Honest), seed == 1);
         net.start();
         net.run_until(30_000);
         net.assert_agreement();
@@ -324,7 +330,7 @@ fn one_crashed_validator_out_of_four_does_not_stop_the_chain() {
     for seed in 1..=10 {
         let mut b = all(4, Behaviour::Honest);
         b[(seed % 4) as usize] = Behaviour::Crashed;
-        let mut net = Net::new(4, seed, b);
+        let mut net = Net::new(4, seed, b, false);
         net.start();
         net.run_until(60_000);
         net.assert_agreement();
@@ -337,7 +343,7 @@ fn two_crashed_validators_out_of_four_halt_without_forking() {
     let mut b = all(4, Behaviour::Honest);
     b[0] = Behaviour::Crashed;
     b[1] = Behaviour::Crashed;
-    let mut net = Net::new(4, 7, b);
+    let mut net = Net::new(4, 7, b, false);
     net.start();
     net.run_until(30_000);
     net.assert_agreement();
@@ -353,7 +359,8 @@ fn an_equivocating_validator_cannot_fork_the_chain() {
             if n == 7 {
                 b[(seed as usize + 3) % n] = Behaviour::Equivocating;
             }
-            let mut net = Net::new(n, seed, b);
+            // Hybrid in some runs: equivocation with post-quantum signatures too.
+            let mut net = Net::new(n, seed, b, seed <= 2);
             net.max_delay = 120;
             net.start();
             net.run_until(60_000);
@@ -366,7 +373,7 @@ fn an_equivocating_validator_cannot_fork_the_chain() {
 #[test]
 fn lossy_network_and_partition_then_recovery() {
     for seed in 1..=10 {
-        let mut net = Net::new(4, seed, all(4, Behaviour::Honest));
+        let mut net = Net::new(4, seed, all(4, Behaviour::Honest), false);
         net.gst = 20_000;
         net.loss_pct = 40;
         net.max_delay = 400;
@@ -387,7 +394,7 @@ fn lossy_network_and_partition_then_recovery() {
 #[test]
 fn messages_lost_at_random_without_partition() {
     for seed in 1..=10 {
-        let mut net = Net::new(7, seed, all(7, Behaviour::Honest));
+        let mut net = Net::new(7, seed, all(7, Behaviour::Honest), false);
         net.gst = 30_000;
         net.loss_pct = 30;
         net.max_delay = 300;

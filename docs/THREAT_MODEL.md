@@ -49,6 +49,38 @@ validateur signe depuis son propre pont.
 - Il n’y a pas d’émetteur ni d’opérateur. Aucun auteur du logiciel ne détient la réserve, ne signe pour la fédération,
   et ne peut arrêter la chaîne. `q` validateurs indépendants le peuvent, ensemble, et personne seul.
 
+## Ordinateur quantique
+
+Un ordinateur quantique assez grand casserait ed25519 et secp256k1 (algorithme de Shor). La chaîne BTCf se défend en
+**hybride** : ML-DSA-65 (NIST FIPS 204, 2024, catégorie de sécurité 3) en plus d’ed25519, via la crate `fips204`
+(`crates/btcf-runtime/src/pq.rs`). Forger exige alors de casser les deux schémas.
+
+- **Validateurs** : chaque validateur de la genèse a une clé ML-DSA indépendante, enregistrée dans la genèse
+  (`btcf-node genesis` écrit `vN/identity.pq.json`). Propositions, votes et certificats de bloc portent les deux
+  signatures (contexte FIPS 204 `btcf-consensus-mldsa65-v1`) ; un vote sans signature ML-DSA valide est ignoré et un
+  certificat qui en contient un est refusé. Les attestations des ponts (dépôts, paiements) sont des transactions
+  hybrides. Un candidat doit avoir enregistré une clé ML-DSA avant `Join`.
+- **Comptes** : un compte enregistre sa clé (`RegisterPqKey`, signée par la nouvelle clé : preuve de possession ;
+  `btcf pq-register`). Ensuite toute transaction qu’il signe doit contenir sa signature ML-DSA (instruction du
+  programme `PQ_PROGRAM`, contexte `btcf-tx-mldsa65-v1`), sinon elle est refusée. Une signature ML-DSA est payée
+  comme une signature ed25519.
+- **Clés indépendantes** : la graine ML-DSA ne dérive pas de la clé ed25519 (sinon casser ed25519 la donnerait).
+
+Limites, à ne pas confondre avec une protection :
+
+- **Bitcoin n’a pas de signature post-quantique.** La caisse est un multisig secp256k1 (P2WSH). Tant que Bitcoin
+  n’adopte pas un tel schéma (BIP-360 n’est qu’une proposition), la réserve est aussi exposée que n’importe quel
+  bitcoin. Le P2WSH cache les clés publiques jusqu’à la dépense : une sortie jamais dépensée ne les révèle pas, une
+  sortie dépensée oui.
+- Un compte qui n’a pas enregistré de clé ML-DSA reste protégé par ed25519 seul.
+- Les clés et signatures sont grosses (1 952 et 3 309 octets) : une transaction hybride fait environ 5 Ko (limite
+  12 Ko), un certificat de bloc environ 3,3 Ko par validateur signataire. C’est le coût de stockage principal ;
+  c’est pourquoi une chaîne inactive ne produit pas de blocs vides, sauf un battement par minute
+  (`btcf-node run --idle-block-ms`).
+- Remplacer une clé ML-DSA demande les signatures de l’ancienne et de la nouvelle : une clé ML-DSA perdue bloque le
+  compte (ed25519 seul ne suffit plus, par construction).
+- L’implémentation `fips204` n’a pas été auditée dans le cadre de ce projet.
+
 ## Réseaux
 
 Regtest ou Signet pour Bitcoin. Chaîne BTCf locale. Jamais de mainnet, jamais de clé réelle.

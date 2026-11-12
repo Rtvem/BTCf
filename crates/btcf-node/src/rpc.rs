@@ -194,11 +194,15 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
 
         // ------------------------------------------------------------ BTCf
         "btcf_getAccount" => {
-            let a = rt.account(&pubkey_param(params, 0)?);
+            let who = pubkey_param(params, 0)?;
+            let a = rt.account(&who);
             let l = rt.bank().ledger().preview(chain.now().max(rt.timestamp())).unwrap_or(*rt.bank().ledger());
             let (assets, shares) = l.share_price().map_err(|e| RpcError(-32000, format!("{e:?}")))?;
             let value = (a.sbtcf as u128 * assets as u128 / shares as u128) as u64;
-            Ok(json!({"btcf": a.btcf, "sbtcf": a.sbtcf, "sbtcfValue": value}))
+            // `postQuantum`: an ML-DSA-65 key is registered; the account's transactions need both signatures.
+            // `postQuantumKey`: that public key, so a wallet can refuse a different local seed before sending.
+            let pq = rt.pq_key(&who);
+            Ok(json!({"btcf": a.btcf, "sbtcf": a.sbtcf, "sbtcfValue": value, "postQuantum": pq.is_some(), "postQuantumKey": pq.map(hex)}))
         }
         "btcf_getLedger" => ledger_json(node),
         "btcf_getValidators" => {

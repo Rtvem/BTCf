@@ -243,6 +243,12 @@ pour le multisig de la caisse. Avant ce droit de vote, cette clé n'est pas dema
 
 Seuil : `q = floor(2n/3) + 1` attestations distinctes pour toute action.
 
+Signatures post-quantiques : chaque validateur a une clé ML-DSA-65 (FIPS 204) enregistrée (dans la genèse, ou par
+`RegisterPqKey` avant `Join`, qui est refusé sans). Ses propositions, votes et précommits portent une signature
+ed25519 **et** une signature ML-DSA ; un certificat de bloc n'est valide que si chacun de ses `q` précommits porte les
+deux. Toute transaction d'un compte qui a enregistré une clé ML-DSA (validateur ou non) doit porter les deux
+signatures. Détails et limites : `docs/THREAT_MODEL.md`, section « Ordinateur quantique ».
+
 Points : un validateur gagne 1 point par opération (dépôt exécuté, rachat réglé, action de gouvernance exécutée) qu'il a
 attestée dans l'époque où elle s'exécute. Les 25 % de l'émission sont répartis au prorata des points (§5.2).
 
