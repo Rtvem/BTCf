@@ -28,7 +28,7 @@ acceptée mais pas encore dans un bloc finalisé n'a pas de statut (`null`).
 | `getSignatureStatuses` | `[signatures]` | `{ context, value: [ { slot, confirmations: null, err, confirmationStatus: "finalized" } \| null ] }` ; une transaction retirée du mempool sans inclusion (frais devenu impayable, blockhash expiré) donne `{ slot: null, err: "<motif>", confirmationStatus: "dropped" }`, définitif sauf renvoi |
 | `getTransaction` | `signature` | `{ slot, blockTime, meta: { fee, err, logMessages }, transaction: { signatures, accounts } }` ou `null` |
 | `getSignaturesForAddress` | `pubkey`, `{ limit? }` | `[ { signature, slot, err, blockTime } ]`, du plus récent au plus ancien |
-| `getBlock` | `slot` | `{ slot, blockhash, previousBlockhash, parentSlot, blockTime, producer, stateHash, signatures: [...] }` ou `null` |
+| `getBlock` | `slot` | `{ slot, blockhash, previousBlockhash, parentSlot, blockTime, producer, stateHash, round, commitSignatures, signatures: [...] }` ou `null` ; `round` et `commitSignatures` valent `null` quand le certificat du bloc n'est pas conservé (seuls le sont ceux des points de contrôle, tous les 32 blocs, des changements de validateurs et du dernier bloc : un bloc certifié rend finaux ses ancêtres) |
 
 `err` vaut `null` en cas de succès, sinon le motif d'échec (texte) ; une transaction incluse mais en échec a payé ses
 frais.

@@ -81,9 +81,14 @@ Limites, à ne pas confondre avec une protection :
   sortie dépensée oui.
 - Un compte qui n’a pas enregistré de clé ML-DSA reste protégé par ed25519 seul.
 - Les clés et signatures sont grosses (1 952 et 3 309 octets) : une transaction hybride fait environ 5 Ko (limite
-  12 Ko), un certificat de bloc environ 3,3 Ko par validateur signataire. C’est le coût de stockage principal ;
-  c’est pourquoi une chaîne inactive ne produit pas de blocs vides, sauf un battement par minute
-  (`btcf-node run --idle-block-ms`).
+  12 Ko), un certificat de bloc environ 3,3 Ko par validateur signataire. C’est pourquoi une chaîne inactive ne
+  produit pas de blocs vides, sauf un battement par minute (`btcf-node run --idle-block-ms`), et pourquoi un nœud
+  ne conserve que les certificats des points de contrôle (tous les 32 blocs), des blocs qui changent l’ensemble des
+  validateurs et du dernier bloc : un bloc certifié rend finaux ses ancêtres par la chaîne des hachages parents.
+- Rattrapage : un nœud en retard reçoit des blocs sans certificat et ne les exécute qu’à l’arrivée d’un descendant
+  certifié (au plus tard le point de contrôle suivant), vérifié contre l’ensemble de validateurs courant ; si cet
+  ensemble change avant le bloc certifié, le lot est refusé (un tel changement garde son certificat). La sécurité
+  est celle d’un certificat par bloc : signer un descendant engage le même quorum que signer chaque ancêtre.
 - Remplacer une clé ML-DSA demande les signatures de l’ancienne et de la nouvelle : une clé ML-DSA perdue bloque le
   compte (ed25519 seul ne suffit plus, par construction).
 - L’implémentation `fips204` n’a pas été auditée dans le cadre de ce projet.

@@ -193,8 +193,9 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                     "blockTime": b.header.timestamp,
                     "producer": b.header.producer.to_string(),
                     "stateHash": b.header.state_hash.to_string(),
-                    "round": c.round,
-                    "commitSignatures": c.votes.len(),
+                    // Null where the certificate is not kept (a descendant certifies the block).
+                    "round": c.map(|c| c.round),
+                    "commitSignatures": c.map(|c| c.votes.len()),
                     "signatures": b.txs.iter().map(|t| t.signatures[0].to_string()).collect::<Vec<_>>(),
                 }),
             })

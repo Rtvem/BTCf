@@ -264,7 +264,8 @@ pub enum Message {
     Tx(Box<Transaction>),
     /// "Send me the committed blocks from this height on."
     SyncRequest { from: u64 },
-    Committed(Box<Block>, Certificate),
+    /// A finalized block, with its certificate where the sender keeps one (see [`crate::chain`]).
+    Committed(Box<Block>, Option<Certificate>),
     /// Handshake: the sender's identity, chain and committed height.
     Hello { node: Pubkey, chain: Hash, height: u64 },
 }

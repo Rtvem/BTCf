@@ -244,14 +244,16 @@ impl Net {
             }
             let outs = match ev {
                 Event::Deliver { msg: Message::Committed(b, c), .. } => {
-                    self.on_committed(node, *b, c);
+                    if let Some(c) = c {
+                        self.on_committed(node, *b, c);
+                    }
                     continue;
                 }
                 Event::Deliver { from, msg: Message::SyncRequest { from: h }, .. } => {
                     let app = &self.apps[node];
                     let replies: Vec<Message> = (h.max(1)..=app.chain.len() as u64)
                         .take(10)
-                        .map(|h| Message::Committed(Box::new(app.chain[h as usize - 1].clone()), app.certs[h as usize - 1].clone()))
+                        .map(|h| Message::Committed(Box::new(app.chain[h as usize - 1].clone()), Some(app.certs[h as usize - 1].clone())))
                         .collect();
                     for m in replies {
                         self.send(node, from, m);

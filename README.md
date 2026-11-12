@@ -6,7 +6,10 @@ reconstituée. La chaîne n'a pas d'émetteur ni d'opérateur ; elle est tenue p
 
 - **BTCf** : la monnaie de la chaîne. Tous les frais se paient en BTCf.
 - **sBTCf** : les parts de staking (pool BTCf).
-- **Inflation** : 4 % par an, composée mensuellement, 25 % aux validateurs et 75 % aux stakers.
+- **Inflation** : la masse de BTCf croît de 4 % par an, émis chaque mois (taux mensuel composé, `1,04^(1/12) − 1`) ;
+  ces BTCf nouveaux vont pour 25 % aux validateurs et 75 % aux stakers. Ce n'est pas un rendement de 4 % : les
+  stakers se partagent 3 % de la masse, soit un rendement nominal de 3 % / (part stakée) — 4 % si 75 % de la masse est
+  stakée, 6 % si 50 % l'est — payé par la dilution des BTCf non stakés.
 - **Couverture** `P = réserve libre / supply effective` (BTC par BTCf) : 1 BTCf = 1 BTC à l'origine.
 
 Il n'existe aucun autre jeton : la chaîne n'a que deux programmes intégrés (jetons et banque) et aucun déploiement
@@ -115,7 +118,9 @@ Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validat
   3-sur-3 des autres, puis rachat et émission sur la nouvelle adresse, réserve Bitcoin égale aux comptes ;
 - environ 2 200 transferts par seconde (4 nœuds sur une machine ; la limite est désormais l'admission, une
   requête HTTP par transaction), finalité médiane environ 430 ms ;
-- chaîne au repos : un bloc vide par minute (environ 15 Mo par jour, surtout les signatures ML-DSA) ;
+- chaîne au repos : un bloc vide par minute, environ 0,7 Mo par jour (calculé d'après la taille des
+  enregistrements : 157 octets par bloc vide, plus un certificat ML-DSA d'environ 10 Ko tous les 32 blocs ; 15 Mo par
+  jour en v0.2, qui gardait un certificat par bloc) ;
 - binaires (release, Linux x86-64) : `btcf-node` 3,4 Mo, `btcf` 1,4 Mo, `btcf-bridge` 5,2 Mo.
 
 **Limites connues** : non audité ; Signet configuré (`start_height`) mais pas encore testé, mainnet refusé ;

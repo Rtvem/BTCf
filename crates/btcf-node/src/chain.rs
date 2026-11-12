@@ -1,5 +1,9 @@
 //! The replicated application behind consensus: the runtime state after the last finalized block,
-//! the finalized blocks with their certificates, the mempool and the append-only block log.
+//! the finalized blocks, the mempool and the append-only block log.
+//!
+//! A certified block makes all its ancestors final through the parent hashes, so a commit
+//! certificate (about 10 KB with ML-DSA) is kept only at checkpoints, where the validator set
+//! changes, and for the last block: an idle chain grows by a header per block instead.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -25,6 +29,8 @@ const MAX_RECORD: usize = 64 << 20;
 const MAX_DROPPED: usize = 10_000;
 /// Signatures to verify in a block from which the work is split across threads.
 const PARALLEL_VERIFY_FROM: usize = 64;
+/// Every this many blocks a certificate is kept; sync batches end there.
+pub const CHECKPOINT: u64 = 32;
 
 /// A mempool transaction: when it arrived, and a digest of its bytes (whose signatures were verified).
 struct Pending {
@@ -34,6 +40,15 @@ struct Pending {
 
 fn digest(tx: &Transaction) -> [u8; 32] {
     Sha256::digest(bincode::serialize(tx).expect("a transaction always encodes")).into()
+}
+
+fn validators_of(rt: &Runtime) -> Vec<Pubkey> {
+    rt.bank().validators().keys().copied().collect()
+}
+
+fn pq_keys_of(rt: &Runtime) -> PqKeys {
+    let validators = rt.bank().validators();
+    rt.pq_keys().iter().filter(|(k, _)| validators.contains_key(k)).map(|(k, v)| (*k, v.clone())).collect()
 }
 
 pub fn wall_ms() -> u64 {
@@ -92,7 +107,12 @@ pub struct Chain {
     genesis: Genesis,
     chain_id: Hash,
     runtime: Runtime,
-    blocks: Vec<(Block, Certificate)>,
+    /// Finalized blocks, with their certificate where one is kept (see the module documentation).
+    blocks: Vec<(Block, Option<Certificate>)>,
+    /// Certificate of the last block when it is not kept with it.
+    tip_cert: Option<Certificate>,
+    /// Blocks received while catching up without a certificate, waiting for a certified descendant.
+    unproven: Vec<Block>,
     txs: HashMap<Signature, TxRecord>,
     by_address: HashMap<Pubkey, Vec<Signature>>,
     mempool: VecDeque<Transaction>,
@@ -113,6 +133,7 @@ pub struct Chain {
     me: Pubkey,
     clock: Clock,
     log: Option<File>,
+    dir: Option<PathBuf>,
 }
 
 impl Chain {
@@ -124,6 +145,8 @@ impl Chain {
             genesis,
             runtime,
             blocks: Vec::new(),
+            tip_cert: None,
+            unproven: Vec::new(),
             txs: HashMap::new(),
             by_address: HashMap::new(),
             mempool: VecDeque::new(),
@@ -137,11 +160,13 @@ impl Chain {
             me,
             clock,
             log: None,
+            dir: None,
         })
     }
 
-    /// A chain persisted in `dir` (`genesis.json`, `blocks.log`): stored blocks are verified and
-    /// replayed; an incomplete last record (crash while writing) is truncated.
+    /// A chain persisted in `dir` (`genesis.json`, `chain.log`, `tip.cert`): stored blocks are
+    /// verified and replayed; an incomplete last record (crash while writing) is truncated. A v0.2
+    /// `blocks.log` (a certificate per block) is rewritten in the current format, then removed.
     pub fn open(genesis: Genesis, me: Pubkey, clock: Clock, dir: &Path) -> Result<Self, ChainError> {
         std::fs::create_dir_all(dir)?;
         let gpath = dir.join("genesis.json");
@@ -155,31 +180,66 @@ impl Chain {
         }
         let mut chain = Self::new(genesis, me, clock)?;
         let path = Self::log_path(dir);
-        let mut good = 0u64;
-        if path.exists() {
-            let mut bytes = Vec::new();
-            File::open(&path)?.read_to_end(&mut bytes)?;
-            let mut at = 0usize;
-            while bytes.len() - at >= 4 {
-                let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-                if len > MAX_RECORD || bytes.len() - at - 4 < len {
-                    break;
-                }
-                let (block, cert): (Block, Certificate) = bincode::deserialize(&bytes[at + 4..at + 4 + len])
-                    .map_err(|_| ChainError::InvalidBlock(chain.height() + 1, "undecodable record"))?;
-                chain.apply_finalized(block, cert)?;
-                at += 4 + len;
-                good = at as u64;
-            }
+        let old = dir.join("blocks.log");
+        if old.exists() {
+            // An interrupted migration left a partial new log: start it over.
+            chain.log = Some(File::create(&path)?);
+            chain.dir = Some(dir.to_path_buf());
+            chain.replay(&old, false)?;
+            std::fs::remove_file(&old)?;
+            return Ok(chain);
         }
+        let good = if path.exists() { chain.replay(&path, true)? } else { 0 };
         let log = OpenOptions::new().create(true).append(true).open(&path)?;
         log.set_len(good)?;
         chain.log = Some(log);
+        chain.dir = Some(dir.to_path_buf());
+        // The last block's certificate, unless the log keeps it (best effort: written after it).
+        if chain.blocks.last().is_some_and(|(_, c)| c.is_none()) {
+            let tip = std::fs::read(Self::tip_cert_path(dir)).ok().and_then(|b| bincode::deserialize::<Certificate>(&b).ok());
+            // Not a checkpoint nor a set change: the validators that certified it are the current ones.
+            chain.tip_cert = tip.filter(|c| c.height == chain.height() && c.block == chain.tip_hash() && chain.signed(c));
+        }
         Ok(chain)
     }
 
+    /// Replays a block log, `current` format or v0.2; returns the length of its complete records.
+    fn replay(&mut self, path: &Path, current: bool) -> Result<u64, ChainError> {
+        let mut bytes = Vec::new();
+        File::open(path)?.read_to_end(&mut bytes)?;
+        let mut at = 0usize;
+        while bytes.len() - at >= 4 {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            if len > MAX_RECORD || bytes.len() - at - 4 < len {
+                break;
+            }
+            let record = &bytes[at + 4..at + 4 + len];
+            let decoded = if current {
+                bincode::deserialize::<(Block, Option<Certificate>)>(record)
+            } else {
+                bincode::deserialize::<(Block, Certificate)>(record).map(|(b, c)| (b, Some(c)))
+            };
+            let (block, cert) = decoded.map_err(|_| ChainError::InvalidBlock(self.height() + 1, "undecodable record"))?;
+            match cert {
+                Some(cert) => self.apply_finalized(block, cert)?,
+                // Written by this node once a certificate of it or of a descendant was checked.
+                None => {
+                    let h = block.header.height;
+                    let (rt, receipts) = self.execute(&block).map_err(|why| ChainError::InvalidBlock(h, why))?;
+                    self.commit(block, None, rt, receipts)?;
+                }
+            }
+            at += 4 + len;
+        }
+        Ok(at as u64)
+    }
+
     pub fn log_path(dir: &Path) -> PathBuf {
-        dir.join("blocks.log")
+        dir.join("chain.log")
+    }
+
+    fn tip_cert_path(dir: &Path) -> PathBuf {
+        dir.join("tip.cert")
     }
 
     // ---------------------------------------------------------------- read access
@@ -206,8 +266,12 @@ impl Chain {
         self.blocks.last().map_or(self.chain_id, |(b, _)| b.hash())
     }
 
-    pub fn block(&self, height: u64) -> Option<&(Block, Certificate)> {
-        height.checked_sub(1).and_then(|i| self.blocks.get(i as usize))
+    /// A finalized block, with its certificate if one is kept (always for the last block, except
+    /// after a restart that lost it).
+    pub fn block(&self, height: u64) -> Option<(&Block, Option<&Certificate>)> {
+        let (block, cert) = self.blocks.get(height.checked_sub(1)? as usize)?;
+        let tip = if height == self.height() { self.tip_cert.as_ref() } else { None };
+        Some((block, cert.as_ref().or(tip)))
     }
 
     pub fn tx(&self, sig: &Signature) -> Option<&TxRecord> {
@@ -242,13 +306,22 @@ impl Chain {
 
     /// The validator set for the next block (sorted).
     pub fn validators(&self) -> Vec<Pubkey> {
-        self.runtime.bank().validators().keys().copied().collect()
+        validators_of(&self.runtime)
     }
 
     /// The ML-DSA keys of that validator set: a validator that has one must sign its votes with it too.
     pub fn pq_keys(&self) -> PqKeys {
-        let validators = self.runtime.bank().validators();
-        self.runtime.pq_keys().iter().filter(|(k, _)| validators.contains_key(k)).map(|(k, v)| (*k, v.clone())).collect()
+        pq_keys_of(&self.runtime)
+    }
+
+    /// Whether `cert` holds a quorum of the current validators (those who certify the next block).
+    fn signed(&self, cert: &Certificate) -> bool {
+        cert.verify(&self.chain_id, &self.validators(), &self.pq_keys())
+    }
+
+    /// Whether the validators who certify the block after `rt` differ from the current ones.
+    fn changes_signers(&self, rt: &Runtime) -> bool {
+        validators_of(rt) != self.validators() || pq_keys_of(rt) != self.pq_keys()
     }
 
     pub fn now(&self) -> i64 {
@@ -372,19 +445,36 @@ impl Chain {
     pub fn apply_finalized(&mut self, block: Block, cert: Certificate) -> Result<(), ChainError> {
         let height = self.height() + 1;
         let id = block.hash();
-        if cert.height != height || cert.block != id || !cert.verify(&self.chain_id, &self.validators(), &self.pq_keys()) {
+        if block.header.height != height || cert.height != height || cert.block != id || !self.signed(&cert) {
             return Err(ChainError::InvalidBlock(height, "invalid commit certificate"));
         }
         let (rt, receipts) = match self.executed.remove(&id) {
             Some(x) => x,
             None => self.execute(&block).map_err(|why| ChainError::InvalidBlock(height, why))?,
         };
+        self.unproven.clear();
+        self.commit(block, Some(cert), rt, receipts)
+    }
+
+    /// Appends an executed block whose finality was checked (its certificate, or a descendant's).
+    fn commit(&mut self, block: Block, cert: Option<Certificate>, rt: Runtime, receipts: Vec<Receipt>) -> Result<(), ChainError> {
+        let height = block.header.height;
+        let keep = height % CHECKPOINT == 0 || self.changes_signers(&rt);
+        let (kept, tip) = if keep { (cert, None) } else { (None, cert) };
         if let Some(log) = &mut self.log {
-            let bytes = bincode::serialize(&(&block, &cert)).map_err(io::Error::other)?;
+            let bytes = bincode::serialize(&(&block, &kept)).map_err(io::Error::other)?;
             log.write_all(&(bytes.len() as u32).to_le_bytes())?;
             log.write_all(&bytes)?;
             log.sync_data()?;
         }
+        if let (Some(dir), Some(cert)) = (&self.dir, &tip) {
+            // Best effort: without it, a restart serves this block uncertified until the next one.
+            let tmp = dir.join("tip.cert.tmp");
+            if bincode::serialize(cert).ok().is_some_and(|b| std::fs::write(&tmp, b).is_ok()) {
+                let _ = std::fs::rename(&tmp, Self::tip_cert_path(dir));
+            }
+        }
+        self.tip_cert = tip;
         self.runtime = rt;
         self.executed.clear();
         let finalized_ms = wall_ms();
@@ -405,7 +495,7 @@ impl Chain {
             };
             self.txs.insert(sig, record);
         }
-        self.blocks.push((block, cert));
+        self.blocks.push((block, kept));
         self.last_full = self.blocks.last().is_some_and(|(b, _)| b.txs.len() >= MAX_BLOCK_TXS);
         self.prune_mempool(&included);
         Ok(())
@@ -449,12 +539,48 @@ impl Chain {
         self.mempool = left;
     }
 
-    /// A finalized block received from a peer while catching up. `Ok(false)`: not the next height.
-    pub fn apply_synced(&mut self, block: Block, cert: Certificate) -> Result<bool, ChainError> {
-        if block.header.height != self.height() + 1 {
-            return Ok(false);
+    /// A finalized block received from a peer while catching up, with its certificate if the peer
+    /// keeps one. A block without one waits for a certified descendant (at the latest the next
+    /// checkpoint), which certifies it through the parent hashes; they are then executed in order,
+    /// and refused if the validator set changes before the certified block (such a change keeps
+    /// its certificate). `Ok(true)`: the chain advanced.
+    pub fn apply_synced(&mut self, block: Block, cert: Option<Certificate>) -> Result<bool, ChainError> {
+        let h = block.header.height;
+        let Some(at) = h.checked_sub(self.height() + 1).map(|i| i as usize) else {
+            return Ok(false); // already final
+        };
+        if at > self.unproven.len() || (cert.is_none() && self.unproven.get(at).is_some_and(|b| b.hash() == block.hash())) {
+            return Ok(false); // a gap, or already waiting
         }
-        self.apply_finalized(block, cert)?;
+        // A different block at a waiting height replaces it and what followed it.
+        self.unproven.truncate(at);
+        let parent = self.unproven.last().map_or_else(|| self.tip_hash(), Block::hash);
+        if block.header.parent != parent {
+            self.unproven.clear();
+            return Err(ChainError::InvalidBlock(h, "wrong parent"));
+        }
+        let Some(cert) = cert else {
+            if h % CHECKPOINT == 0 {
+                self.unproven.clear();
+                return Err(ChainError::InvalidBlock(h, "checkpoint without its certificate"));
+            }
+            self.unproven.push(block);
+            return Ok(false);
+        };
+        let waiting = std::mem::take(&mut self.unproven);
+        if cert.height != h || cert.block != block.hash() || !self.signed(&cert) {
+            return Err(ChainError::InvalidBlock(h, "invalid commit certificate"));
+        }
+        for b in waiting {
+            let bh = b.header.height;
+            let (rt, receipts) = self.execute(&b).map_err(|why| ChainError::InvalidBlock(bh, why))?;
+            if self.changes_signers(&rt) {
+                return Err(ChainError::InvalidBlock(bh, "validator set changes without a certificate"));
+            }
+            self.commit(b, None, rt, receipts)?;
+        }
+        let (rt, receipts) = self.execute(&block).map_err(|why| ChainError::InvalidBlock(h, why))?;
+        self.commit(block, Some(cert), rt, receipts)?;
         Ok(true)
     }
 }

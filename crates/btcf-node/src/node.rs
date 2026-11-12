@@ -13,13 +13,10 @@ use std::time::{Duration, Instant};
 
 use btcf_runtime::{Genesis, Hash, Pubkey, Transaction, TxError};
 
-use crate::chain::{wall_secs, Chain, ChainError, Clock};
+use crate::chain::{wall_secs, Chain, ChainError, Clock, CHECKPOINT};
 use crate::consensus::{Consensus, Output, Timeout, Timeouts};
 use crate::net::{encode, ConnId, NetEvent, Network, PeerSender};
 use crate::types::{Identity, Message};
-
-/// Finalized blocks sent per sync reply.
-pub const SYNC_BATCH: u64 = 32;
 
 pub struct Config {
     pub genesis: Genesis,
@@ -263,10 +260,12 @@ impl Node {
                 }
             }
             Message::SyncRequest { from } => {
-                let to = self.chain.height().min(from.saturating_add(SYNC_BATCH - 1));
+                // A batch ends at a checkpoint (or the last block), whose certificate certifies it.
+                let to = self.chain.height().min(from.div_ceil(CHECKPOINT).max(1).saturating_mul(CHECKPOINT));
                 for h in from.max(1)..=to {
-                    let (b, c) = self.chain.block(h).expect("finalized").clone();
-                    self.send_to(conn, &Message::Committed(Box::new(b), c));
+                    let (b, c) = self.chain.block(h).expect("finalized");
+                    let msg = Message::Committed(Box::new(b.clone()), c.cloned());
+                    self.send_to(conn, &msg);
                 }
             }
             Message::Committed(block, cert) => {
@@ -276,7 +275,7 @@ impl Node {
                     Ok(true) => {
                         self.advance(false);
                         let known = self.peer_heights.get(&conn).copied().unwrap_or(0);
-                        if self.chain.height() % SYNC_BATCH == 0 && known > self.chain.height() {
+                        if self.chain.height() % CHECKPOINT == 0 && known > self.chain.height() {
                             self.request_sync(conn, true);
                         }
                     }

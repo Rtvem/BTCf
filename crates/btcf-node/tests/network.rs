@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use btcf_core::UNIT;
+use btcf_node::chain::CHECKPOINT;
 use btcf_node::client::RpcClient;
 use btcf_node::consensus::Timeouts;
 use btcf_node::node::{Config, Handle, Node};
@@ -202,9 +203,10 @@ fn four_validators_over_tcp_end_to_end() {
     h3.stop();
     let s = net.client(0).slot().unwrap();
     net.run(0, &[ix::transfer(&alice.pubkey(), &bob.pubkey(), 5_000)], &[&alice]).unwrap();
-    net.wait_slot(0, s + 5);
+    net.wait_slot(0, s + 2 * CHECKPOINT + 5);
 
-    // Restart it from its block log: it replays, then syncs the blocks it missed.
+    // Restart it from its block log: it replays, then syncs the blocks it missed, over several
+    // checkpoints (most of them come without a certificate).
     let p2p = TcpListener::bind(net.p2p[3]).expect("the stopped node released its P2P port");
     let rpc = TcpListener::bind(net.rpc[3]).expect("the stopped node released its RPC port");
     net.handles[3] = Some(net.spawn(3, p2p, rpc));
@@ -221,6 +223,9 @@ fn four_validators_over_tcp_end_to_end() {
             assert_eq!(b0["stateHash"], bi["stateHash"]);
         }
     }
+    // Certificates are kept at checkpoints only (and for the last block).
+    assert!(net.block(3, CHECKPOINT)["commitSignatures"].as_u64().is_some_and(|n| n >= 3));
+    assert!(net.block(3, CHECKPOINT + 1)["commitSignatures"].is_null());
     let producers: std::collections::BTreeSet<String> =
         (1..=check).map(|h| net.block(0, h)["producer"].as_str().unwrap().to_owned()).collect();
     assert!(producers.len() >= 3, "blocks were produced by {producers:?}");
