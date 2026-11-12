@@ -183,8 +183,16 @@ fn a_v0_2_log_with_a_certificate_per_block_is_migrated() {
     assert!(!dir.join("blocks.log").exists());
     assert!(chain.block(CHECKPOINT).unwrap().1.is_some() && chain.block(39).unwrap().1.is_none());
     drop(chain);
-    let chain = Chain::open(g, keys[0].pubkey(), Box::new(|| T), &dir).unwrap();
+    let chain = Chain::open(g.clone(), keys[0].pubkey(), Box::new(|| T), &dir).unwrap();
     assert_eq!((chain.height(), chain.tip_hash()), (40, mem.tip_hash()));
     assert!(chain.block(40).unwrap().1.is_some());
+    drop(chain);
+
+    // A record cut short by a crash is dropped on open.
+    let log = Chain::log_path(&dir);
+    let len = std::fs::metadata(&log).unwrap().len();
+    std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(&[200, 0, 0, 0, 1, 2, 3]).unwrap();
+    let chain = Chain::open(g, keys[0].pubkey(), Box::new(|| T), &dir).unwrap();
+    assert_eq!((chain.height(), std::fs::metadata(&log).unwrap().len()), (40, len));
     let _ = std::fs::remove_dir_all(&dir);
 }

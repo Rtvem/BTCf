@@ -111,7 +111,7 @@ Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isol�
 
 Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validateurs :
 
-- 100 tests Rust du workspace, modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
+- 102 tests Rust du workspace, modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
   (`apps/web/e2e.mjs`) : émission, transfert, staking, rachat, candidature de validateur ;
 - de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`) : émission par une
   transaction, rachat payé par le multisig, départ d'un validateur, déplacement de la réserve vers le multisig

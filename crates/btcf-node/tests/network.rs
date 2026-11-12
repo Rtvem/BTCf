@@ -160,6 +160,11 @@ fn four_validators_over_tcp_end_to_end() {
     assert_eq!(a2, a - UNIT / 4 - FEE, "alice paid the amount and one signature fee in BTCf");
     net.run(2, &[ix::transfer(&bob.pubkey(), &alice.pubkey(), 1_000)], &[&sponsor, &bob]).unwrap();
     assert_eq!(net.account(3, &bob.pubkey()).0, UNIT / 4 - 1_000, "the sponsor paid bob's fee");
+    let sigs = net.client(3).call("getSignaturesForAddress", json!([bob.pubkey().to_string()])).unwrap();
+    let last = net.client(3).call("getTransaction", json!([sigs[0]["signature"]])).unwrap();
+    assert_eq!(last["transaction"]["signatures"].as_array().unwrap().len(), 2, "sponsor and bob signed: {last}");
+    assert!(last["transaction"]["accounts"].as_array().unwrap().contains(&json!(bob.pubkey().to_string())));
+    assert_eq!((last["meta"]["fee"].as_u64(), last["meta"]["err"].is_null()), (Some(2 * FEE), true), "{last}");
 
     // An account without BTCf cannot pay: the transaction is refused before inclusion.
     let carol = Keypair::new_from_array([4; 32]);

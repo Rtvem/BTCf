@@ -59,12 +59,14 @@ pub fn wall_secs() -> i64 {
     (wall_ms() / 1000) as i64
 }
 
-/// A finalized transaction, for the RPC.
+/// A finalized transaction, for the RPC; the transaction itself stays in its block
+/// ([`Chain::transaction`]).
 #[derive(Debug, Clone)]
 pub struct TxRecord {
     pub slot: u64,
+    /// Position in the block.
+    pub index: u32,
     pub block_time: i64,
-    pub tx: Transaction,
     pub receipt: Receipt,
     /// When this node first received the transaction (Unix ms), if it went through its mempool.
     pub received_ms: Option<u64>,
@@ -205,19 +207,27 @@ impl Chain {
 
     /// Replays a block log, `current` format or v0.2; returns the length of its complete records.
     fn replay(&mut self, path: &Path, current: bool) -> Result<u64, ChainError> {
-        let mut bytes = Vec::new();
-        File::open(path)?.read_to_end(&mut bytes)?;
-        let mut at = 0usize;
-        while bytes.len() - at >= 4 {
-            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-            if len > MAX_RECORD || bytes.len() - at - 4 < len {
+        // Record by record: the log does not have to fit in memory.
+        let mut file = io::BufReader::new(File::open(path)?);
+        let mut record = Vec::new();
+        let mut at = 0u64;
+        loop {
+            let mut len = [0u8; 4];
+            if file.read_exact(&mut len).is_err() {
                 break;
             }
-            let record = &bytes[at + 4..at + 4 + len];
+            let len = u32::from_le_bytes(len) as usize;
+            if len > MAX_RECORD {
+                break;
+            }
+            record.resize(len, 0);
+            if file.read_exact(&mut record).is_err() {
+                break;
+            }
             let decoded = if current {
-                bincode::deserialize::<(Block, Option<Certificate>)>(record)
+                bincode::deserialize::<(Block, Option<Certificate>)>(&record)
             } else {
-                bincode::deserialize::<(Block, Certificate)>(record).map(|(b, c)| (b, Some(c)))
+                bincode::deserialize::<(Block, Certificate)>(&record).map(|(b, c)| (b, Some(c)))
             };
             let (block, cert) = decoded.map_err(|_| ChainError::InvalidBlock(self.height() + 1, "undecodable record"))?;
             match cert {
@@ -229,9 +239,9 @@ impl Chain {
                     self.commit(block, None, rt, receipts)?;
                 }
             }
-            at += 4 + len;
+            at += 4 + len as u64;
         }
-        Ok(at as u64)
+        Ok(at)
     }
 
     pub fn log_path(dir: &Path) -> PathBuf {
@@ -276,6 +286,10 @@ impl Chain {
 
     pub fn tx(&self, sig: &Signature) -> Option<&TxRecord> {
         self.txs.get(sig)
+    }
+
+    pub fn transaction(&self, record: &TxRecord) -> &Transaction {
+        &self.blocks[record.slot as usize - 1].0.txs[record.index as usize]
     }
 
     /// Signatures of the finalized transactions that reference `key`, oldest first.
@@ -479,7 +493,7 @@ impl Chain {
         self.executed.clear();
         let finalized_ms = wall_ms();
         let included: HashSet<Signature> = receipts.iter().map(|r| r.signature).collect();
-        for (tx, receipt) in block.txs.iter().zip(receipts) {
+        for (index, (tx, receipt)) in block.txs.iter().zip(receipts).enumerate() {
             let sig = receipt.signature;
             for key in &tx.message.account_keys {
                 self.by_address.entry(*key).or_default().push(sig);
@@ -487,8 +501,8 @@ impl Chain {
             let received_ms = self.pending.remove(&sig).map(|p| p.received_ms);
             let record = TxRecord {
                 slot: height,
+                index: index as u32,
                 block_time: block.header.timestamp,
-                tx: tx.clone(),
                 receipt,
                 received_ms,
                 finalized_ms,

@@ -152,15 +152,15 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
         }
         "getTransaction" => {
             let sig = sig_from(param(params, 0).ok_or_else(|| invalid("expected a signature"))?)?;
-            Ok(match chain.tx(&sig) {
+            Ok(match chain.tx(&sig).map(|r| (r, chain.transaction(r))) {
                 None => Value::Null,
-                Some(r) => json!({
+                Some((r, tx)) => json!({
                     "slot": r.slot,
                     "blockTime": r.block_time,
                     "meta": {"fee": r.receipt.fee, "err": err_text(&r.receipt.status), "logMessages": r.receipt.logs},
                     "transaction": {
-                        "signatures": r.tx.signatures.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                        "accounts": r.tx.message.account_keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+                        "signatures": tx.signatures.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        "accounts": tx.message.account_keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
                     },
                     "timing": {"receivedMs": r.received_ms, "finalizedMs": r.finalized_ms,
                                "latencyMs": r.received_ms.map(|t| r.finalized_ms.saturating_sub(t))},
