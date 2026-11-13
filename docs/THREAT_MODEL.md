@@ -111,6 +111,28 @@ Limites, à ne pas confondre avec une protection :
   moins quelques nœuds `--archive` doivent garder toute l’histoire pour les audits.
 - Un instantané contient tout l’état, y compris les clés publiques ; il ne contient aucune clé privée.
 
+## Optimisations de débit
+
+Chaque raccourci garde la même vérification ; seul le travail répété disparaît.
+
+- **Hash d’état incrémental** (`btcf-state-v3`) : les comptes sont rangés en 4 096 groupes selon les premiers bits de
+  leur adresse, et seuls les groupes modifiés sont rehachés. Un attaquant qui fabrique des adresses tombant toutes dans
+  le même groupe ne fait que perdre ce gain : le coût revient à celui d’un hachage complet, borné par les limites de
+  bloc. Le hash ne change pas de sens (toujours tout l’état), mais son format a changé : un réseau v2 doit repartir
+  de zéro.
+- **Signatures vérifiées une fois** : un nœud mémorise l’empreinte SHA-256 des **octets complets** des transactions
+  dont il a vérifié les signatures (au plus 400 000, environ 30 Mo, les plus anciennes oubliées d’abord). Une copie
+  modifiée, même d’un seul bit de signature, a une autre empreinte et est vérifiée à nouveau (test
+  `a_checked_transaction_does_not_vouch_for_a_forged_copy`). Seuls les succès sont mémorisés. Remplir ce cache de
+  transactions valides mais inutiles ne fait que dégrader le gain, jamais la vérification.
+- **Admission hors du fil de consensus** : le décodage et la vérification ed25519 se font dans les fils HTTP et
+  réseau, avec au plus « cœurs − 1 » fils d’aide pour tout le processus. Un afflux de transactions ralentit
+  l’admission, pas le vote.
+- **Limites de bloc** : 8 000 transactions et 8 Mo par bloc, sous la limite de 16 Mo d’un message entre nœuds. Un
+  bloc plus gros est refusé (« too many bytes »).
+- **Renvois** : une proposition déjà soutenue par un quorum de prévotes n’est plus renvoyée, seuls les votes le
+  sont. Un nœud qui l’a manquée reçoit le bloc par la synchronisation une fois décidé.
+
 ## Réseaux
 
 Regtest ou Signet pour Bitcoin. Chaîne BTCf locale. Jamais de mainnet, jamais de clé réelle.

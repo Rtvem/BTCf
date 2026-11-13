@@ -59,11 +59,14 @@ btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json \
 | `--peer ADDR` | — | pair à contacter, répétable |
 | `--rpc ADDR` | désactivé | adresse d'écoute JSON-RPC |
 | `--web DIR` | désactivé | fichiers statiques servis par le nœud |
-| `--block-ms N` | 400 | cadence de production des blocs |
+| `--block-ms N` | 100 | pause après un bloc finalisé avant la hauteur suivante, quand des transactions attendent |
 | `--idle-block-ms N` | 60000 | au plus un bloc vide par intervalle quand la chaîne est inactive (0 : un bloc tous les `--block-ms`) |
 | `--prune` | désactivé | efface du journal les blocs antérieurs au dernier instantané |
 | `--archive` | désactivé | pas d’instantané : rejoue toute l’histoire au démarrage et indexe chaque transaction |
 | `--trust-block H:HASH` | — | nœud neuf : télécharge auprès des pairs l’instantané du bloc `H` (multiple de 1024) dont le hash est `HASH` |
+
+Variable d’environnement `BTCF_TRACE` (toute valeur) : une ligne par bloc finalisé sur la sortie d’erreur (nombre de
+transactions, tour, durée de la hauteur et de l’application, taille du mempool), pour mesurer le débit.
 
 ### Instantanés d’état
 
@@ -91,7 +94,8 @@ Le nœud télécharge l’instantané par morceaux de 4 Mo, vérifie qu’il cor
 suivants normalement. C’est une confiance explicite dans ce hash (comme le state sync de Cosmos ou le checkpoint
 sync d’Ethereum) : voir `docs/THREAT_MODEL.md`.
 
-Le format d’état a changé (`btcf-state-v2`) : un `.localnet` créé avant doit être effacé (`scripts/localnet.sh reset`).
+Le format du hash d’état a changé (`btcf-state-v3`, hachage incrémental) : un `.localnet` créé avant doit être
+effacé (`scripts/localnet.sh reset`).
 
 ## Portefeuille
 

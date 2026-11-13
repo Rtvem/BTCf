@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use btcf_runtime::{BlockContext, Genesis, Hash, Pubkey, Receipt, Runtime, Signature, Transaction, TxError, Unseal};
@@ -23,9 +24,11 @@ use crate::consensus::App;
 use crate::types::{Block, BlockHeader, Certificate, PqKeys};
 
 /// Transactions per block, at most.
-pub const MAX_BLOCK_TXS: usize = 2_000;
+pub const MAX_BLOCK_TXS: usize = 8_000;
+/// Encoded transactions per block, at most: a proposal must fit in a frame ([`crate::net::MAX_FRAME`]).
+pub const MAX_BLOCK_BYTES: u64 = 8 << 20;
 /// Transactions waiting in the mempool, at most.
-pub const MAX_MEMPOOL: usize = 20_000;
+pub const MAX_MEMPOOL: usize = 100_000;
 /// How far in the future (seconds) a block timestamp may be, by the validator's own clock.
 pub const MAX_CLOCK_DRIFT: i64 = 10;
 /// Size of a block-log record, at most (bytes).
@@ -114,6 +117,49 @@ fn digest(tx: &Transaction) -> [u8; 32] {
     Sha256::digest(bincode::serialize(tx).expect("a transaction always encodes")).into()
 }
 
+/// Transactions (by digest of their bytes) whose ed25519 signatures this node has checked,
+/// shared by its threads: one relayed by a peer and then proposed is not checked twice.
+#[derive(Default)]
+pub struct Checked(Mutex<(HashSet<[u8; 32]>, VecDeque<[u8; 32]>)>);
+
+/// Digests remembered, at most (the oldest are forgotten first).
+const CHECKED_KEPT: usize = 400_000;
+
+impl Checked {
+    fn contains(&self, d: &[u8; 32]) -> bool {
+        self.0.lock().is_ok_and(|g| g.0.contains(d))
+    }
+
+    fn insert(&self, ds: impl IntoIterator<Item = [u8; 32]>) {
+        if let Ok(mut g) = self.0.lock() {
+            let (set, order) = &mut *g;
+            for d in ds {
+                if set.insert(d) {
+                    order.push_back(d);
+                }
+            }
+            while order.len() > CHECKED_KEPT {
+                if let Some(old) = order.pop_front() {
+                    set.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// [`verify_each`], skipping and remembering what this node checked already.
+    pub fn verify_each(&self, txs: &[&Transaction]) -> Vec<bool> {
+        let digests: Vec<[u8; 32]> = txs.iter().map(|tx| digest(tx)).collect();
+        let todo: Vec<usize> = (0..txs.len()).filter(|&i| !self.contains(&digests[i])).collect();
+        let valid = verify_each(&todo.iter().map(|&i| txs[i]).collect::<Vec<_>>());
+        let mut out = vec![true; txs.len()];
+        for (&i, ok) in todo.iter().zip(&valid) {
+            out[i] = *ok;
+        }
+        self.insert(todo.iter().zip(valid).filter(|(_, ok)| *ok).map(|(&i, _)| digests[i]));
+        out
+    }
+}
+
 fn validators_of(rt: &Runtime) -> Vec<Pubkey> {
     rt.bank().validators().keys().copied().collect()
 }
@@ -129,6 +175,62 @@ pub fn wall_ms() -> u64 {
 
 pub fn wall_secs() -> i64 {
     (wall_ms() / 1000) as i64
+}
+
+/// Whether the ed25519 signatures of each transaction are valid, checked in parallel from
+/// [`PARALLEL_VERIFY_FROM`] transactions on.
+pub fn verify_each(txs: &[&Transaction]) -> Vec<bool> {
+    // A panic counts as an invalid signature, on the caller's share as on a helper's.
+    let check = |part: &[&Transaction]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| part.iter().map(|tx| tx.verify().is_ok()).collect::<Vec<_>>())).unwrap_or_else(|_| vec![false; part.len()])
+    };
+    if txs.len() < PARALLEL_VERIFY_FROM {
+        return check(txs);
+    }
+    let helpers = Helpers::take(MAX_VERIFY_THREADS - 1);
+    std::thread::scope(|s| {
+        let mut parts = txs.chunks(txs.len().div_ceil(helpers.0 + 1));
+        let mine = parts.next().unwrap_or_default();
+        let spawned: Vec<_> = parts.map(|part| (part.len(), s.spawn(move || check(part)))).collect();
+        let mut valid = check(mine);
+        for (n, p) in spawned {
+            valid.extend(p.join().unwrap_or_else(|_| vec![false; n]));
+        }
+        valid
+    })
+}
+
+/// Threads verifying one batch at most, its caller included.
+const MAX_VERIFY_THREADS: usize = 8;
+
+/// Helper threads verifying signatures across the whole process, at most one fewer than its cores:
+/// the RPC workers and connection readers of a busy node (or of several in one process) each
+/// verify their own share and borrow what is left, rather than each spawning a thread per core and
+/// starving the consensus thread.
+static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Helpers(usize);
+
+impl Helpers {
+    fn take(want: usize) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let max = CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get())).saturating_sub(1);
+        let mut n = HELPERS.load(SeqCst);
+        loop {
+            let got = want.min(max.saturating_sub(n));
+            match HELPERS.compare_exchange_weak(n, n + got, SeqCst, SeqCst) {
+                Ok(_) => return Self(got),
+                Err(now) => n = now,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        HELPERS.fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A finalized transaction, for the RPC; the transaction itself stays in its block
@@ -222,6 +324,8 @@ pub struct Chain {
     log_len: u64,
     dir: Option<PathBuf>,
     storage: Storage,
+    /// Shared with the node's network and HTTP threads, which check signatures before the core.
+    pub checked: Arc<Checked>,
 }
 
 /// A block executed on top of the chain: the sealed state, the receipts, what sealing overwrote.
@@ -262,6 +366,7 @@ impl Chain {
             log_len: 0,
             dir: None,
             storage: Storage::default(),
+            checked: Arc::default(),
         })
     }
 
@@ -552,6 +657,12 @@ impl Chain {
     /// Accepts a transaction into the mempool. With `preflight`, it is first executed against the
     /// finalized state and refused if it would be rejected there.
     pub fn submit(&mut self, tx: Transaction, preflight: bool) -> Result<Signature, TxError> {
+        self.admit(tx, preflight, false)
+    }
+
+    /// [`Chain::submit`] of a transaction whose ed25519 signatures the caller verified (on
+    /// another thread, see [`verify_each`]) when `verified`.
+    pub fn admit(&mut self, tx: Transaction, preflight: bool, verified: bool) -> Result<Signature, TxError> {
         let sig = *tx.signatures.first().ok_or(TxError::Malformed)?;
         if self.txs.contains_key(&sig) {
             return Err(TxError::AlreadyProcessed);
@@ -564,8 +675,12 @@ impl Chain {
         }
         if preflight {
             let ctx = self.next_context(self.next_producer());
-            self.runtime.simulate(&ctx, &tx)?;
-        } else if tx.verify().is_err() {
+            if verified {
+                self.runtime.simulate_verified(&ctx, &tx)?;
+            } else {
+                self.runtime.simulate(&ctx, &tx)?;
+            }
+        } else if !verified && tx.verify().is_err() {
             return Err(TxError::InvalidSignature);
         } else if !self.runtime.is_recent_blockhash(&tx.message.recent_blockhash) {
             return Err(TxError::BlockhashNotFound);
@@ -610,17 +725,7 @@ impl Chain {
     /// Verifies the ed25519 signatures of the transactions not [`Chain::admitted`], in parallel.
     fn verify_unseen(&self, txs: &[Transaction]) -> bool {
         let unseen: Vec<&Transaction> = txs.iter().filter(|tx| !self.admitted(tx)).collect();
-        if unseen.len() < PARALLEL_VERIFY_FROM {
-            return unseen.iter().all(|tx| tx.verify().is_ok());
-        }
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
-        std::thread::scope(|s| {
-            let parts: Vec<_> = unseen
-                .chunks(unseen.len().div_ceil(threads))
-                .map(|part| s.spawn(move || part.iter().all(|tx| tx.verify().is_ok())))
-                .collect();
-            parts.into_iter().all(|p| p.join().unwrap_or(false))
-        })
+        self.checked.verify_each(&unseen).into_iter().all(|ok| ok)
     }
 
     fn execute(&self, block: &Block) -> Result<Executed, &'static str> {
@@ -640,6 +745,9 @@ impl Chain {
         if block.txs.len() > MAX_BLOCK_TXS {
             return Err("too many transactions");
         }
+        if block.txs.iter().map(|tx| bincode::serialized_size(tx).unwrap_or(u64::MAX)).fold(0u64, u64::saturating_add) > MAX_BLOCK_BYTES {
+            return Err("too many bytes");
+        }
         if h.tx_root != Block::tx_root(&block.txs) {
             return Err("transaction root mismatch");
         }
@@ -653,7 +761,7 @@ impl Chain {
         for tx in &block.txs {
             receipts.push(rt.process_verified(&ctx, tx).map_err(|_| "contains a rejected transaction")?);
         }
-        if rt.state_hash() != h.state_hash {
+        if rt.commit_hash() != h.state_hash {
             return Err("state hash mismatch");
         }
         let unseal = rt.seal(&ctx, block.hash());
@@ -912,14 +1020,20 @@ impl App for Chain {
         rt.begin_block(&ctx);
         let mut txs = Vec::new();
         let mut receipts = Vec::new();
+        let mut bytes = 0;
         for tx in &self.mempool {
             if txs.len() == MAX_BLOCK_TXS {
                 break;
+            }
+            let size = bincode::serialized_size(tx).unwrap_or(u64::MAX);
+            if bytes + size > MAX_BLOCK_BYTES {
+                continue;
             }
             // Mempool transactions had their ed25519 signatures verified on admission.
             if let Ok(r) = rt.process_verified(&ctx, tx) {
                 txs.push(tx.clone());
                 receipts.push(r);
+                bytes += size;
             }
         }
         let header = BlockHeader {
@@ -928,7 +1042,7 @@ impl App for Chain {
             timestamp: ctx.timestamp,
             producer: self.me,
             tx_root: Block::tx_root(&txs),
-            state_hash: rt.state_hash(),
+            state_hash: rt.commit_hash(),
         };
         let block = Block { header, txs };
         let unseal = rt.seal(&ctx, block.hash());
@@ -951,5 +1065,25 @@ impl App for Chain {
             }
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use btcf_runtime::instruction as ix;
+    use btcf_runtime::{Keypair, Signer};
+
+    #[test]
+    fn a_checked_transaction_does_not_vouch_for_a_forged_copy() {
+        let (alice, bob) = (Keypair::new(), Keypair::new());
+        let good = Transaction::new_signed_with_payer(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 5)], Some(&alice.pubkey()), &[&alice], Hash::default());
+        let mut forged = good.clone();
+        let mut sig: [u8; 64] = forged.signatures[0].into();
+        sig[0] ^= 1;
+        forged.signatures[0] = sig.into();
+        let checked = Checked::default();
+        assert_eq!(checked.verify_each(&[&good, &forged]), [true, false]);
+        assert_eq!(checked.verify_each(&[&forged, &good]), [false, true], "a failure is not remembered as a success");
     }
 }

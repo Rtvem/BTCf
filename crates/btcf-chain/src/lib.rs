@@ -211,6 +211,11 @@ impl<V: ValidatorId> Bank<V> {
         self.deposits.iter()
     }
 
+    /// The same set, shared: an unchanged `Arc` means an unchanged set (it is copied on write).
+    pub fn credited_set(&self) -> &Arc<BTreeSet<OutPoint>> {
+        &self.deposits
+    }
+
     pub fn next_redeem_id(&self) -> RedeemId {
         self.next_redeem_id
     }

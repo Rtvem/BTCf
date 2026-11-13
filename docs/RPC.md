@@ -33,6 +33,16 @@ acceptée mais pas encore dans un bloc finalisé n'a pas de statut (`null`).
 `err` vaut `null` en cas de succès, sinon le motif d'échec (texte) ; une transaction incluse mais en échec a payé ses
 frais.
 
+**Lots.** Un corps peut être un tableau d'appels (lot JSON-RPC 2.0, au plus 4 Mo) : la réponse est le tableau des
+réponses, dans le même ordre. Pour envoyer beaucoup de transactions, un lot de `sendTransaction` évite une requête
+HTTP par transaction ; leurs signatures sont vérifiées en parallèle avant d'atteindre le nœud. Chaque appel du lot
+réussit ou échoue seul.
+
+```json
+[{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["<tx base64>",{"encoding":"base64"}]},
+ {"jsonrpc":"2.0","id":2,"method":"sendTransaction","params":["<tx base64>",{"encoding":"base64"}]}]
+```
+
 ## Méthodes BTCf
 
 | Méthode | Résultat |

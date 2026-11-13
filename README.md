@@ -64,10 +64,27 @@ attestations des ponts portent les deux signatures. Un compte enregistre la sien
 ed25519 seul ne signe plus pour lui. Un candidat validateur doit l'avoir fait avant `join`. Bitcoin, lui, n'a pas
 encore de signature post-quantique : la caisse reste un multisig secp256k1 (voir `docs/THREAT_MODEL.md`).
 
-**Blocs.** Finalité BFT en un bloc. Une hauteur ne démarre que s'il y a des transactions (sinon un bloc vide par
-minute, pour montrer que le réseau vit) : une chaîne inactive ne grossit presque pas. Mesure locale (4 nœuds sur une
-même machine de 6 Go, transferts ed25519) : 4 000 transferts finalisés en 1,8 s, environ 2 200 tx/s
-(`cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`).
+**Blocs.** Finalité BFT en un bloc (au plus 8 000 transactions et 8 Mo). Une hauteur ne démarre que s'il y a des
+transactions (sinon un bloc vide par minute, pour montrer que le réseau vit) : une chaîne inactive ne grossit presque
+pas. Pour aller vite sans rien vérifier de moins : hash d'état incrémental (seuls les comptes modifiés sont
+rehachés), copie d'état en O(1), signatures vérifiées en parallèle hors du fil de consensus et une seule fois par
+nœud, blocs partagés au lieu d'être copiés, lots JSON-RPC (`docs/RPC.md`).
+
+Mesure locale, tout sur un seul portable (Ryzen 5 5500U, 6 cœurs, WSL 2,8 Go), clients compris, 32 000 transferts
+ed25519 envoyés par lots de 250 :
+
+| Validateurs | Finalisées par seconde |
+|---|---|
+| 1 | environ 12 000 |
+| 4, sur les mêmes cœurs (chacun vérifie et exécute tout) | 1 700 à 5 200 selon la charge du portable (partagé avec d'autres programmes) |
+
+Commande : `BTCF_VALIDATORS=4 BTCF_PER_SENDER=1000 cargo test --release -p btcf-node --test network throughput --
+--ignored --nocapture` (`BTCF_TRACE=1` détaille chaque bloc).
+
+**Et Solana ?** La comparaison à nombre égal de validateurs n'a pas encore été faite : il faut lancer un validateur
+Solana (Agave) sur la même machine, avec la même charge. Ces chiffres ne permettent donc pas de dire que BTCf est
+plus rapide que Solana. Ils ne viennent pas non plus d'un vrai réseau : 4 validateurs sur un portable se disputent
+les mêmes cœurs. Enfin, BTCf a au plus 16 validateurs, bien moins qu'un réseau Solana public.
 
 **Pas de rechargement de toute l'histoire.** Comme Kaspa, un nœud écrit un instantané de l'état tous les 1024 blocs,
 lié au hash du bloc. Au redémarrage, il le charge et ne rejoue que les blocs suivants. `--prune` efface les blocs
@@ -116,17 +133,18 @@ Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isol�
 
 Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validateurs :
 
-- 102 tests Rust du workspace, modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
+- 108 tests Rust du workspace (plus 2 mesures lancées à la main), modèle de référence Python, 35 tests du SDK :
+  verts ; parcours navigateur
   (`apps/web/e2e.mjs`) : émission, transfert, staking, rachat, candidature de validateur ;
 - de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`) : émission par une
   transaction, rachat payé par le multisig, départ d'un validateur, déplacement de la réserve vers le multisig
   3-sur-3 des autres, puis rachat et émission sur la nouvelle adresse, réserve Bitcoin égale aux comptes ;
-- environ 2 200 transferts par seconde (4 nœuds sur une machine ; la limite est désormais l'admission, une
-  requête HTTP par transaction), finalité médiane environ 430 ms ;
+- 1 700 à 5 200 transferts finalisés par seconde avec 4 validateurs sur la même machine selon sa charge, environ
+  12 000 avec un seul (voir « Blocs ») ; finalité médiane d'environ 370 ms sur le réseau local au repos ;
 - chaîne au repos : un bloc vide par minute, environ 0,7 Mo par jour (calculé d'après la taille des
   enregistrements : 157 octets par bloc vide, plus un certificat ML-DSA d'environ 10 Ko tous les 32 blocs ; 15 Mo par
   jour en v0.2, qui gardait un certificat par bloc) ;
-- binaires (release, Linux x86-64) : `btcf-node` 3,4 Mo, `btcf` 1,4 Mo, `btcf-bridge` 5,2 Mo.
+- binaires (release, Linux x86-64) : `btcf-node` 3,9 Mo, `btcf` 1,5 Mo, `btcf-bridge` 5,3 Mo.
 
 **Limites connues** : non audité ; Signet configuré (`start_height`) mais pas encore testé, mainnet refusé ;
 pas de slashing (par conception, la mise est rendue au départ) ; la caisse Bitcoin reste un multisig secp256k1,

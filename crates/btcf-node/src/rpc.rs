@@ -1,6 +1,8 @@
 //! JSON-RPC 2.0 over HTTP (docs/RPC.md): a Solana-compatible subset plus `btcf_*` methods.
-//! HTTP worker threads only parse and forward; requests are answered on the core thread.
+//! HTTP worker threads parse requests, decode the transactions sent and check their signatures;
+//! requests are answered on the core thread.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Component, Path, PathBuf};
@@ -15,13 +17,18 @@ use btcf_core::{BPS_DEN, VALIDATOR_SHARE_BPS};
 use btcf_runtime::{Pubkey, Signature, Transaction};
 use serde_json::{json, Value};
 
+use crate::chain::Checked;
 use crate::node::{Event, Node};
 
 /// Largest request body accepted.
-const MAX_BODY: u64 = 1 << 20;
+const MAX_BODY: u64 = 4 << 20;
 
 #[derive(Debug)]
-struct RpcError(i64, String);
+pub struct RpcError(i64, String);
+
+/// The transactions a request sends, by call index (0 for a single call): decoded, and their
+/// ed25519 signatures checked, by the HTTP worker rather than the core thread.
+pub type Prepared = HashMap<usize, Result<Transaction, RpcError>>;
 
 fn invalid(msg: impl Into<String>) -> RpcError {
     RpcError(-32602, msg.into())
@@ -68,24 +75,85 @@ fn err_text(r: &Result<(), btcf_runtime::TxError>) -> Value {
     }
 }
 
+fn parse_error() -> String {
+    json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}).to_string()
+}
+
 /// Handles one request body (a call or a batch) and returns the response body.
 pub fn handle(node: &mut Node, body: &str) -> String {
-    let v: Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => return json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}).to_string(),
-    };
-    let out = match v {
-        Value::Array(calls) => Value::Array(calls.iter().map(|c| call(node, c)).collect()),
-        c => call(node, &c),
+    match serde_json::from_str(body) {
+        Ok(v) => {
+            let sent = prepare(&v, &node.chain.checked);
+            handle_parsed(node, v, sent)
+        }
+        Err(_) => parse_error(),
+    }
+}
+
+/// [`handle`] of a request already parsed, its transactions [`prepare`]d.
+pub fn handle_parsed(node: &mut Node, request: Value, mut sent: Prepared) -> String {
+    let out = match request {
+        Value::Array(calls) => Value::Array(calls.iter().enumerate().map(|(i, c)| call(node, c, sent.remove(&i))).collect()),
+        c => call(node, &c, sent.remove(&0)),
     };
     out.to_string()
 }
 
-fn call(node: &mut Node, req: &Value) -> Value {
+/// Decodes the transactions of the `sendTransaction` calls in `request` and checks their
+/// signatures (in parallel for a large batch). Runs on an HTTP worker.
+pub fn prepare(request: &Value, checked: &Checked) -> Prepared {
+    let calls: Vec<&Value> = match request {
+        Value::Array(calls) => calls.iter().collect(),
+        c => vec![c],
+    };
+    let mut out: Prepared = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.get("method").and_then(Value::as_str) == Some("sendTransaction"))
+        .map(|(i, c)| (i, decode_tx(c.get("params").unwrap_or(&Value::Null))))
+        .collect();
+    let decoded: Vec<(usize, &Transaction)> = out.iter().filter_map(|(i, r)| r.as_ref().ok().map(|tx| (*i, tx))).collect();
+    let valid = checked.verify_each(&decoded.iter().map(|(_, tx)| *tx).collect::<Vec<_>>());
+    let forged: Vec<usize> = decoded.iter().zip(valid).filter(|(_, ok)| !ok).map(|((i, _), _)| *i).collect();
+    for i in forged {
+        out.insert(i, Err(rejected(btcf_runtime::TxError::InvalidSignature)));
+    }
+    out
+}
+
+/// The transactions whose signatures are valid (relayed by a peer).
+pub fn verified(txs: Vec<Transaction>, checked: &Checked) -> Vec<Transaction> {
+    let valid = checked.verify_each(&txs.iter().collect::<Vec<_>>());
+    txs.into_iter().zip(valid).filter_map(|(tx, ok)| ok.then_some(tx)).collect()
+}
+
+fn rejected(e: btcf_runtime::TxError) -> RpcError {
+    RpcError(-32002, format!("Transaction rejected: {e:?}"))
+}
+
+/// The transaction of a `sendTransaction` call (base64 only).
+fn decode_tx(params: &Value) -> Result<Transaction, RpcError> {
+    let data = param(params, 0).and_then(Value::as_str).ok_or_else(|| invalid("expected a transaction"))?;
+    let encoding = param(params, 1).and_then(|c| c.get("encoding")).and_then(Value::as_str).unwrap_or("base58");
+    if encoding != "base64" {
+        return Err(invalid("only base64 encoding is supported"));
+    }
+    bincode::deserialize(&b64(data)?).map_err(|_| invalid("invalid transaction"))
+}
+
+fn preflight(params: &Value) -> bool {
+    !param(params, 1).and_then(|c| c.get("skipPreflight")).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn call(node: &mut Node, req: &Value, sent: Option<Result<Transaction, RpcError>>) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!([]));
-    match dispatch(node, method, &params) {
+    let result = match sent {
+        Some(tx) => tx.and_then(|tx| node.submit_checked(tx, preflight(&params), true).map(|sig| json!(sig.to_string())).map_err(rejected)),
+        None => dispatch(node, method, &params),
+    };
+    match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(RpcError(code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
     }
@@ -115,18 +183,8 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
             Ok(json!({"context": ctx, "value": rt.fee_for(&tx)}))
         }
         "sendTransaction" => {
-            let data = param(params, 0).and_then(Value::as_str).ok_or_else(|| invalid("expected a transaction"))?;
-            let cfg = param(params, 1).cloned().unwrap_or(json!({}));
-            let encoding = cfg.get("encoding").and_then(Value::as_str).unwrap_or("base58");
-            if encoding != "base64" {
-                return Err(invalid("only base64 encoding is supported"));
-            }
-            let tx: Transaction = bincode::deserialize(&b64(data)?).map_err(|_| invalid("invalid transaction"))?;
-            let preflight = !cfg.get("skipPreflight").and_then(Value::as_bool).unwrap_or(false);
-            match node.submit(tx, preflight) {
-                Ok(sig) => Ok(json!(sig.to_string())),
-                Err(e) => Err(RpcError(-32002, format!("Transaction rejected: {e:?}"))),
-            }
+            let tx = decode_tx(params)?;
+            node.submit(tx, preflight(params)).map(|sig| json!(sig.to_string())).map_err(rejected)
         }
         "getSignatureStatuses" => {
             let sigs = param(params, 0).and_then(Value::as_array).ok_or_else(|| invalid("expected signatures"))?;
@@ -466,13 +524,13 @@ impl RpcServer {
 const WORKERS: usize = 4;
 
 /// Serves HTTP on `listener`.
-pub fn serve(listener: TcpListener, core: Sender<Event>, web_dir: Option<PathBuf>) -> std::io::Result<RpcServer> {
+pub fn serve(listener: TcpListener, core: Sender<Event>, web_dir: Option<PathBuf>, checked: Arc<Checked>) -> std::io::Result<RpcServer> {
     let addr = listener.local_addr()?;
     let server = Arc::new(tiny_http::Server::from_listener(listener, None).map_err(std::io::Error::other)?);
     let web = Arc::new(web_dir);
     let mut workers = Vec::new();
     for i in 0..WORKERS {
-        let (server, core, web) = (server.clone(), core.clone(), web.clone());
+        let (server, core, web, checked) = (server.clone(), core.clone(), web.clone(), checked.clone());
         workers.push(thread::Builder::new().name(format!("rpc-{i}")).spawn(move || {
             for mut req in server.incoming_requests() {
                 let resp = match req.method() {
@@ -480,11 +538,19 @@ pub fn serve(listener: TcpListener, core: Sender<Event>, web_dir: Option<PathBuf
                     tiny_http::Method::Post => {
                         let mut body = String::new();
                         let ok = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), MAX_BODY), &mut body).is_ok();
-                        let (tx, rx) = mpsc::channel();
-                        let answer = if ok && core.send(Event::Rpc { body, reply: tx }).is_ok() {
-                            rx.recv_timeout(Duration::from_secs(15)).ok()
-                        } else {
-                            None
+                        // Parsing, decoding and signature checks happen here, on this worker.
+                        let answer = match serde_json::from_str::<Value>(&body) {
+                            _ if !ok => None,
+                            Err(_) => Some(parse_error()),
+                            Ok(request) => {
+                                let sent = prepare(&request, &checked);
+                                let (tx, rx) = mpsc::channel();
+                                if core.send(Event::Rpc { request, sent, reply: tx }).is_ok() {
+                                    rx.recv_timeout(Duration::from_secs(15)).ok()
+                                } else {
+                                    None
+                                }
+                            }
                         };
                         match answer {
                             Some(a) => with_cors(

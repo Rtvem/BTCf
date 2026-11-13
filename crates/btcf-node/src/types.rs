@@ -146,7 +146,9 @@ pub struct Proposal {
     pub height: u64,
     pub round: u32,
     pub valid_round: Option<u32>,
-    pub block: Block,
+    /// Shared, not copied, between the consensus state, the messages re-sent and the decision
+    /// (encoded exactly as a plain `Block`).
+    pub block: Arc<Block>,
     pub proposer: Pubkey,
     pub signature: Signature,
     pub pq_signature: Vec<u8>,
@@ -157,7 +159,8 @@ impl Proposal {
         encode(&(b"btcf-proposal-v1", chain, height, round, valid_round, block))
     }
 
-    pub fn new(id: &Identity, chain: Hash, height: u64, round: u32, valid_round: Option<u32>, block: Block) -> Self {
+    pub fn new(id: &Identity, chain: Hash, height: u64, round: u32, valid_round: Option<u32>, block: impl Into<Arc<Block>>) -> Self {
+        let block = block.into();
         let (signature, pq_signature) = id.sign(&Self::payload(&chain, height, round, valid_round, &block.hash()));
         Self { chain, height, round, valid_round, block, proposer: id.pubkey(), signature, pq_signature }
     }
@@ -272,4 +275,6 @@ pub enum Message {
     SnapshotRequest { height: u64 },
     /// Part `index` of `total` of an encoded [`crate::chain::Snapshot`].
     SnapshotPart { height: u64, index: u32, total: u32, bytes: Vec<u8> },
+    /// Transactions accepted by the sender since its last such message, relayed in one frame.
+    Txs(Vec<Transaction>),
 }

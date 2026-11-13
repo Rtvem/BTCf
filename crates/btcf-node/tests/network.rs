@@ -310,16 +310,24 @@ fn mempool_leftovers_get_a_block_or_a_reason() {
     assert_eq!(net.client(0).call("btcf_getNetwork", json!([])).unwrap()["mempool"], 0);
 }
 
-/// Throughput on 4 local nodes (one machine): pre-signed transfers sent in parallel to the four
-/// RPC servers, timed until the last one is finalized.
+fn env_or(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Throughput on local nodes (one machine): pre-signed transfers sent in parallel to every RPC
+/// server, in JSON-RPC batches, timed until the last one is finalized.
 /// `cargo test --release -p btcf-node --test network throughput -- --ignored --nocapture`
+/// (`BTCF_VALIDATORS`, `BTCF_SENDERS`, `BTCF_PER_SENDER`, `BTCF_BATCH`: 4, 32, 500, 250; a batch of 1
+/// sends one HTTP request per transaction).
 #[test]
 #[ignore = "benchmark"]
 fn throughput() {
-    const SENDERS: usize = 16;
-    const PER_SENDER: u64 = 250;
-    let net = Net::start(4, Some(60_000));
-    let senders: Vec<Keypair> = (0..SENDERS).map(|i| Keypair::new_from_array([100 + i as u8; 32])).collect();
+    let validators = env_or("BTCF_VALIDATORS", 4);
+    let senders_n = env_or("BTCF_SENDERS", 32);
+    let per_sender = env_or("BTCF_PER_SENDER", 500) as u64;
+    let batch = env_or("BTCF_BATCH", 250).max(1);
+    let net = Net::start(validators, Some(60_000));
+    let senders: Vec<Keypair> = (0..senders_n).map(|i| Keypair::new_from_array([100 + i as u8; 32])).collect();
     for (i, s) in senders.iter().enumerate() {
         net.deposit(&s.pubkey(), UNIT, 10 + i as u8);
     }
@@ -327,23 +335,28 @@ fn throughput() {
     let blockhash = net.client(0).latest_blockhash().unwrap();
     let mut txs = Vec::new();
     for s in &senders {
-        for i in 0..PER_SENDER {
+        for i in 0..per_sender {
             txs.push(Transaction::new_signed_with_payer(&[ix::transfer(&s.pubkey(), &bob, 1 + i)], Some(&s.pubkey()), &[s], blockhash));
         }
     }
     let total = txs.len();
-    let expected: u64 = SENDERS as u64 * (1..=PER_SENDER).sum::<u64>();
+    let expected: u64 = senders_n as u64 * (1..=per_sender).sum::<u64>();
     let slot0 = net.client(0).slot().unwrap();
     let t0 = Instant::now();
-    let chunks: Vec<Vec<Transaction>> = (0..4).map(|k| txs.iter().skip(k).step_by(4).cloned().collect()).collect();
+    // Two client threads per node, each sending its share in batches.
+    let lanes = 2 * validators;
+    let chunks: Vec<Vec<Transaction>> = (0..lanes).map(|k| txs.iter().skip(k).step_by(lanes).cloned().collect()).collect();
     let threads: Vec<_> = chunks
         .into_iter()
         .enumerate()
         .map(|(k, chunk)| {
-            let addr = net.rpc[k];
+            let addr = net.rpc[k % validators];
             std::thread::spawn(move || {
                 let c = RpcClient::from_addr(addr);
-                chunk.iter().filter(|tx| c.send(tx).is_err()).count()
+                if batch == 1 {
+                    return chunk.iter().filter(|tx| c.send(tx).is_err()).count();
+                }
+                chunk.chunks(batch).map(|b| c.send_batch(b, false).map_or(b.len(), |r| r.iter().filter(|r| r.is_err()).count())).sum()
             })
         })
         .collect();
@@ -359,7 +372,7 @@ fn throughput() {
     let done = t0.elapsed();
     let blocks = net.client(0).slot().unwrap() - slot0;
     eprintln!(
-        "throughput: {total} transfers ({refused} refused), accepted in {sent:?} ({:.0} tx/s), all final in {done:?} ({:.0} tx/s), {blocks} blocks",
+        "throughput: {validators} validators, {total} transfers in batches of {batch} ({refused} refused), accepted in {sent:?} ({:.0} tx/s), all final in {done:?} ({:.0} tx/s), {blocks} blocks",
         total as f64 / sent.as_secs_f64(),
         total as f64 / done.as_secs_f64()
     );

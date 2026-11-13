@@ -13,8 +13,11 @@
 
 pub mod instruction;
 pub mod pq;
+mod state;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+pub use state::{Accounts, Recent};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use btcf_chain::{Bank, OutPoint};
@@ -323,7 +326,7 @@ pub struct Runtime {
     genesis_hash: Hash,
     fee_per_signature: u64,
     bank: Bank<Pubkey>,
-    accounts: BTreeMap<Pubkey, Account>,
+    accounts: Accounts,
     /// BTCf locked by accounts waiting to become validators, or already seated. Spendable balance excludes it.
     bonds: BTreeMap<Pubkey, u64>,
     // Shared copy-on-write (here and `pq_keys`): rarely written, so a snapshot of the state taken
@@ -343,16 +346,38 @@ pub struct Runtime {
     /// The multisig before the last rotation: payments it made before the move stay verifiable.
     retired: Option<Custody>,
     /// Recent block hashes, oldest first, with the signatures processed under each.
-    recent: VecDeque<(Hash, Vec<Signature>)>,
-    /// Every signature in `recent`, for the replay check.
-    #[serde(skip)]
-    recent_sigs: HashSet<Signature>,
+    recent: Recent,
     slot: u64,
     timestamp: i64,
     /// While a transaction executes: the previous value of every account it wrote, oldest first,
     /// so that a failure rolls the accounts back without a copy of the state.
     #[serde(skip)]
     journal: Option<Vec<(Pubkey, Option<Account>)>>,
+    #[serde(skip)]
+    hashed: Hashed,
+}
+
+/// Digests of the shared sets that change rarely (ML-DSA keys, credited deposits), with the
+/// version of the set each was computed from: holding that `Arc` keeps it from being reused.
+#[derive(Clone, Default)]
+struct Hashed {
+    pq_keys: Option<(Arc<BTreeMap<Pubkey, Arc<[u8]>>>, [u8; 32])>,
+    credited: Option<(Arc<BTreeSet<OutPoint>>, [u8; 32])>,
+}
+
+/// Derived from the state: never a difference between two states.
+impl PartialEq for Hashed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Hashed {}
+
+impl std::fmt::Debug for Hashed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hashed")
+    }
 }
 
 /// Accounts of the transaction being executed, with the message's signer/writable flags.
@@ -455,16 +480,16 @@ impl Runtime {
             genesis_hash,
             fee_per_signature: genesis.fee_per_signature,
             bank,
-            accounts: BTreeMap::new(),
+            accounts: Accounts::default(),
             bonds: BTreeMap::new(),
             redeems: Arc::default(),
             ticket_owners: Arc::default(),
             attestations: BTreeMap::new(),
-            recent: VecDeque::from([(genesis_hash, Vec::new())]),
-            recent_sigs: HashSet::new(),
+            recent: Recent::new(genesis_hash),
             slot: 0,
             timestamp: genesis.genesis_ts,
             journal: None,
+            hashed: Hashed::default(),
         })
     }
 
@@ -508,7 +533,7 @@ impl Runtime {
         self.accounts.get(key).copied().unwrap_or_default()
     }
 
-    pub fn accounts(&self) -> &BTreeMap<Pubkey, Account> {
+    pub fn accounts(&self) -> &Accounts {
         &self.accounts
     }
 
@@ -530,11 +555,11 @@ impl Runtime {
 
     /// The most recent block hash: the one new transactions should reference.
     pub fn latest_blockhash(&self) -> Hash {
-        self.recent.back().expect("never empty").0
+        self.recent.latest()
     }
 
     pub fn is_recent_blockhash(&self, hash: &Hash) -> bool {
-        self.recent.iter().any(|(h, _)| h == hash)
+        self.recent.position(hash).is_some()
     }
 
     pub fn slot(&self) -> u64 {
@@ -629,12 +654,21 @@ impl Runtime {
     /// What [`Runtime::process`] would return in block `ctx`, leaving the state unchanged
     /// (preflight). Across an epoch boundary it runs on a copy that started the block.
     pub fn simulate(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        self.simulate_with(ctx, tx, false)
+    }
+
+    /// [`Runtime::simulate`] for a transaction whose ed25519 signatures the caller verified.
+    pub fn simulate_verified(&mut self, ctx: &BlockContext, tx: &Transaction) -> Result<Receipt, TxError> {
+        self.simulate_with(ctx, tx, true)
+    }
+
+    fn simulate_with(&mut self, ctx: &BlockContext, tx: &Transaction, verified: bool) -> Result<Receipt, TxError> {
         if self.epoch_due(ctx.timestamp) {
             let mut next = self.clone();
             next.begin_block(ctx);
-            return next.run(ctx, tx, false, false);
+            return next.run(ctx, tx, false, verified);
         }
-        self.run(ctx, tx, false, false)
+        self.run(ctx, tx, false, verified)
     }
 
     fn run(&mut self, ctx: &BlockContext, tx: &Transaction, commit: bool, verified: bool) -> Result<Receipt, TxError> {
@@ -669,12 +703,8 @@ impl Runtime {
         }
         let pq_signatures = self.verify_pq(tx, &decoded, num_signers)?;
         let signature = tx.signatures[0];
-        let recent = self
-            .recent
-            .iter()
-            .position(|(h, _)| *h == tx.message.recent_blockhash)
-            .ok_or(TxError::BlockhashNotFound)?;
-        if self.recent_sigs.contains(&signature) {
+        let recent = self.recent.position(&tx.message.recent_blockhash).ok_or(TxError::BlockhashNotFound)?;
+        if self.recent.is_processed(recent, &signature) {
             return Err(TxError::AlreadyProcessed);
         }
 
@@ -727,8 +757,7 @@ impl Runtime {
         }
         if commit {
             self.journal = None;
-            self.recent[recent].1.push(signature);
-            self.recent_sigs.insert(signature);
+            self.recent.record(recent, signature);
         } else {
             self.rollback(before, 0);
         }
@@ -738,14 +767,12 @@ impl Runtime {
     /// A copy of the state without its large parts (accounts, recent signatures, journal), which
     /// [`Runtime::rollback`] keeps from the live state.
     fn light_copy(&mut self) -> Self {
-        let accounts = std::mem::take(&mut self.accounts);
-        let recent = std::mem::take(&mut self.recent);
-        let recent_sigs = std::mem::take(&mut self.recent_sigs);
+        let accounts = std::mem::replace(&mut self.accounts, Accounts::placeholder());
+        let recent = std::mem::replace(&mut self.recent, Recent::placeholder());
         let journal = self.journal.take();
         let snap = self.clone();
         self.accounts = accounts;
         self.recent = recent;
-        self.recent_sigs = recent_sigs;
         self.journal = journal;
         snap
     }
@@ -761,13 +788,11 @@ impl Runtime {
                 None => self.accounts.remove(&key),
             };
         }
-        let accounts = std::mem::take(&mut self.accounts);
-        let recent = std::mem::take(&mut self.recent);
-        let recent_sigs = std::mem::take(&mut self.recent_sigs);
+        let accounts = std::mem::replace(&mut self.accounts, Accounts::placeholder());
+        let recent = std::mem::replace(&mut self.recent, Recent::placeholder());
         *self = snap;
         self.accounts = accounts;
         self.recent = recent;
-        self.recent_sigs = recent_sigs;
         self.journal = (mark > 0).then_some(journal);
     }
 
@@ -813,30 +838,18 @@ impl Runtime {
         let mut unseal = Unseal { slot: self.slot, timestamp: self.timestamp, dropped: Vec::new() };
         self.slot = ctx.slot;
         self.timestamp = self.timestamp.max(ctx.timestamp);
-        self.recent.push_back((block_hash, Vec::new()));
-        while self.recent.len() > MAX_RECENT_BLOCKHASHES {
-            if let Some((hash, sigs)) = self.recent.pop_front() {
-                for s in &sigs {
-                    self.recent_sigs.remove(s);
-                }
-                unseal.dropped.push((hash, sigs));
-            }
-        }
+        unseal.dropped = self.recent.push(block_hash, MAX_RECENT_BLOCKHASHES);
         unseal
     }
 
     /// The state as it was before sealing block `block_hash` returned `unseal`: the state that block's
     /// header commits to (`state_hash`). `None` if this state was not sealed that way.
     pub fn unsealed(&self, block_hash: &Hash, unseal: &Unseal) -> Option<Runtime> {
-        let mut rt = self.clone();
-        let (last, sigs) = rt.recent.pop_back()?;
-        if last != *block_hash || !sigs.is_empty() || unseal.timestamp > rt.timestamp {
+        if unseal.timestamp > self.timestamp || self.recent.len() - 1 + unseal.dropped.len() > MAX_RECENT_BLOCKHASHES {
             return None;
         }
-        for (hash, sigs) in unseal.dropped.iter().rev() {
-            rt.recent_sigs.extend(sigs.iter().copied());
-            rt.recent.push_front((*hash, sigs.clone()));
-        }
+        let mut rt = self.clone();
+        rt.recent = self.recent.unpush(block_hash, &unseal.dropped)?;
         rt.slot = unseal.slot;
         rt.timestamp = unseal.timestamp;
         Some(rt)
@@ -850,7 +863,8 @@ impl Runtime {
     /// A state read back from [`Runtime::snapshot`] bytes of a chain started from `genesis`. Checks
     /// its consistency, not its truth: the caller compares a state hash with a certified block.
     pub fn from_snapshot(genesis: &Genesis, bytes: &[u8]) -> Result<Self, SnapshotError> {
-        let (version, mut rt): (u32, Runtime) = bincode::deserialize(bytes).map_err(|_| SnapshotError::Undecodable)?;
+        // Decoding already refuses a signature listed twice under one block hash.
+        let (version, rt): (u32, Runtime) = bincode::deserialize(bytes).map_err(|_| SnapshotError::Undecodable)?;
         if version != SNAPSHOT_VERSION {
             return Err(SnapshotError::Version(version));
         }
@@ -861,11 +875,9 @@ impl Runtime {
         if rt.recent.is_empty() || rt.recent.len() > MAX_RECENT_BLOCKHASHES {
             return Err(SnapshotError::Inconsistent);
         }
-        let sigs: usize = rt.recent.iter().map(|(_, s)| s.len()).sum();
-        rt.recent_sigs = rt.recent.iter().flat_map(|(_, s)| s.iter().copied()).collect();
         let keys_ok = rt.pq_keys.values().all(|k| pq::is_valid_public_key(k))
             && rt.btc_keys.values().chain(rt.custody.keys.iter()).all(|k| matches!(k[0], 2 | 3));
-        if rt.recent_sigs.len() != sigs || !keys_ok || rt.accounts.values().any(|a| *a == Account::default()) {
+        if !keys_ok || rt.accounts.values().any(|a| *a == Account::default()) {
             return Err(SnapshotError::Inconsistent);
         }
         rt.check_invariants().map_err(|_| SnapshotError::Inconsistent)?;
@@ -1190,8 +1202,38 @@ impl Runtime {
 
     /// Commitment to the complete state, compared by validators after every block.
     pub fn state_hash(&self) -> Hash {
+        self.hash_with(self.accounts.root(), self.recent.root(), self.pq_digest(), self.credited_digest())
+    }
+
+    /// [`Runtime::state_hash`], keeping the digests it computed: the next call only hashes again
+    /// what changed in between (the accounts and signatures a block wrote), not the whole state.
+    pub fn commit_hash(&mut self) -> Hash {
+        let (accounts, recent) = (self.accounts.fold(), self.recent.fold());
+        let (pq, credited) = (self.pq_digest(), self.credited_digest());
+        self.hashed = Hashed { pq_keys: Some((self.pq_keys.clone(), pq)), credited: Some((self.bank.credited_set().clone(), credited)) };
+        self.hash_with(accounts, recent, pq, credited)
+    }
+
+    fn pq_digest(&self) -> [u8; 32] {
+        match &self.hashed.pq_keys {
+            Some((keys, d)) if Arc::ptr_eq(keys, &self.pq_keys) => *d,
+            _ => section_digest(b"pq-keys", self.pq_keys.iter().map(|(k, key)| [k.as_ref(), Sha256::digest(key).as_slice()].concat())),
+        }
+    }
+
+    fn credited_digest(&self) -> [u8; 32] {
+        let set = self.bank.credited_set();
+        match &self.hashed.credited {
+            Some((s, d)) if Arc::ptr_eq(s, set) => *d,
+            _ => section_digest(b"credited", set.iter().map(|o| [o.txid.as_slice(), &o.vout.to_le_bytes()].concat())),
+        }
+    }
+
+    fn hash_with(&self, accounts: [u8; 32], recent: [u8; 32], pq_keys: [u8; 32], credited: [u8; 32]) -> Hash {
         let mut h = Sha256::new();
-        h.update(b"btcf-state-v2");
+        // v3: accounts, recent signatures, ML-DSA keys and credited deposits enter as digests
+        // kept between blocks.
+        h.update(b"btcf-state-v3");
         h.update(self.genesis_hash.as_ref());
         h.update(self.slot.to_le_bytes());
         h.update(self.timestamp.to_le_bytes());
@@ -1230,17 +1272,17 @@ impl Runtime {
             v
         }));
         section(&mut h, b"bonds", self.bonds.iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
-        section(&mut h, b"pq-keys", self.pq_keys.iter().map(|(k, key)| [k.as_ref(), Sha256::digest(key).as_slice()].concat()));
+        h.update(pq_keys);
         section(&mut h, b"btc-keys", self.btc_keys.iter().map(|(k, key)| [k.as_ref(), key.as_slice()].concat()));
         section(&mut h, b"custody", std::iter::once(&self.custody).chain(&self.retired).map(|c| c.hash().to_vec()));
         section(&mut h, b"balances", self.bank.validator_balances().iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"tickets", self.bank.tickets().iter().map(|(id, t)| {
             [id.to_le_bytes(), t.assets.to_le_bytes(), t.unlock_ts.to_le_bytes()].concat()
         }));
-        section(&mut h, b"credited", self.bank.credited().map(|o| [o.txid.as_slice(), &o.vout.to_le_bytes()].concat()));
-        section(&mut h, b"accounts", self.accounts.iter().map(|(k, a)| {
-            [k.as_ref(), &a.btcf.to_le_bytes(), &a.sbtcf.to_le_bytes()].concat()
-        }));
+        h.update(credited);
+        h.update(b"accounts");
+        h.update((self.accounts.len() as u64).to_le_bytes());
+        h.update(accounts);
         section(&mut h, b"redeems", self.redeems.iter().map(|(id, r)| {
             [&id.to_le_bytes(), r.owner.as_ref(), &r.payout_sats.to_le_bytes(), &(r.script_pubkey.len() as u64).to_le_bytes(), &r.script_pubkey].concat()
         }));
@@ -1253,16 +1295,16 @@ impl Runtime {
             }
             v
         }));
-        section(&mut h, b"recent", self.recent.iter().map(|(b, sigs)| {
-            let mut v = b.as_ref().to_vec();
-            v.extend((sigs.len() as u64).to_le_bytes());
-            for s in sigs {
-                v.extend_from_slice(s.as_ref());
-            }
-            v
-        }));
+        h.update(b"recent");
+        h.update(recent);
         Hash::new_from_array(h.finalize().into())
     }
+}
+
+fn section_digest(name: &[u8], items: impl Iterator<Item = Vec<u8>>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    section(&mut h, name, items);
+    h.finalize().into()
 }
 
 fn section(h: &mut Sha256, name: &[u8], items: impl Iterator<Item = Vec<u8>>) {

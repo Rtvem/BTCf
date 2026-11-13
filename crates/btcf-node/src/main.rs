@@ -3,7 +3,7 @@
 //! ```text
 //! btcf-node genesis --validators 4 --out .localnet [--fee 1000]
 //! btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json --p2p 127.0.0.1:9100 \
-//!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 400] [--idle-block-ms 60000] [--bridge .localnet/bridge.json]
+//!               --peer 127.0.0.1:9101 ... [--rpc 127.0.0.1:8899] [--web apps/web/dist] [--block-ms 100] [--idle-block-ms 60000] [--bridge .localnet/bridge.json]
 //!               [--prune | --archive] [--trust-block HEIGHT:HASH]
 //! ```
 //!
@@ -84,7 +84,7 @@ fn run(args: &Args) -> Result<(), String> {
         Some(a) => Some(TcpListener::bind(&a).map_err(|e| format!("--rpc {a}: {e}"))?),
         None => None,
     };
-    let block_ms: u64 = args.value("--block-ms").unwrap_or("400".into()).parse().map_err(|_| "--block-ms: integer")?;
+    let block_ms: u64 = args.value("--block-ms").unwrap_or("100".into()).parse().map_err(|_| "--block-ms: integer")?;
     // An idle chain does not grow: an empty block at most every minute (0: a block every --block-ms).
     let idle: u64 = args.value("--idle-block-ms").unwrap_or("60000".into()).parse().map_err(|_| "--idle-block-ms: integer")?;
     // Restart from the last state snapshot (default); --archive replays everything and indexes every

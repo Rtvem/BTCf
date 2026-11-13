@@ -4,6 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
+use std::sync::Arc;
 
 use btcf_node::consensus::{App, Consensus, Output, Timeout, Timeouts};
 use btcf_node::types::{Block, BlockHeader, Certificate, Identity, Message, PqKeys, Proposal, Vote};
@@ -169,7 +170,7 @@ impl Net {
                 Message::Vote(Vote::new(&key, v.chain, v.kind, v.height, v.round, fake))
             }
             Message::Proposal(p) => {
-                let mut block = p.block.clone();
+                let mut block = (*p.block).clone();
                 block.header.timestamp += 1_000;
                 Message::Proposal(Box::new(Proposal::new(&key, p.chain, p.height, p.round, p.valid_round, block)))
             }
@@ -191,7 +192,7 @@ impl Net {
                 Output::Decide { block, certificate } => {
                     assert!(certificate.verify(&CHAIN, &self.validators, &self.pq), "invalid certificate");
                     assert_eq!(certificate.block, block.hash());
-                    self.commit(node, block, certificate);
+                    self.commit(node, Arc::unwrap_or_clone(block), certificate);
                 }
             }
         }

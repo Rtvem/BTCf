@@ -53,7 +53,11 @@ pub struct Config {
 
 pub enum Event {
     Net(NetEvent),
-    Rpc { body: String, reply: Sender<String> },
+    /// A JSON-RPC request parsed by an HTTP worker, with the transactions it sends already
+    /// decoded and their signatures checked there ([`crate::rpc::prepare`]).
+    Rpc { request: serde_json::Value, sent: crate::rpc::Prepared, reply: Sender<String> },
+    /// Transactions relayed by a peer, their signatures checked on the connection's thread.
+    PeerTxs(Vec<Transaction>),
     /// Runs a closure on the core thread (tests, embedding).
     Inspect(Box<dyn FnOnce(&mut Node) + Send>),
     Stop,
@@ -116,6 +120,10 @@ pub struct Node {
     trust: Option<(u64, Hash)>,
     /// Parts of the trusted snapshot received so far.
     snapshot_parts: Vec<Option<Vec<u8>>>,
+    /// Transactions accepted from clients, relayed to the peers in one message per event.
+    outbox: Vec<Transaction>,
+    /// `BTCF_TRACE` set: one line per finalized block on stderr.
+    trace: bool,
 }
 
 impl Node {
@@ -147,6 +155,8 @@ impl Node {
             network: None,
             trust: None,
             snapshot_parts: Vec::new(),
+            outbox: Vec::new(),
+            trace: std::env::var_os("BTCF_TRACE").is_some(),
         })
     }
 
@@ -160,10 +170,17 @@ impl Node {
         let (tx, rx) = mpsc::channel::<Event>();
         let p2p_addr = cfg.p2p.local_addr()?;
         let sink_tx = tx.clone();
-        let sink: crate::net::Sink = Arc::new(move |e| sink_tx.send(Event::Net(e)).is_ok());
+        let checked = node.chain.checked.clone();
+        let sink_checked = checked.clone();
+        // Relayed transactions are checked here, on each connection's thread, not on the core.
+        let sink: crate::net::Sink = Arc::new(move |e| match e {
+            NetEvent::Message { msg: Message::Tx(tx), .. } => sink_tx.send(Event::PeerTxs(crate::rpc::verified(vec![*tx], &sink_checked))).is_ok(),
+            NetEvent::Message { msg: Message::Txs(txs), .. } => sink_tx.send(Event::PeerTxs(crate::rpc::verified(txs, &sink_checked))).is_ok(),
+            e => sink_tx.send(Event::Net(e)).is_ok(),
+        });
         node.network = Some(Network::start(cfg.p2p, cfg.peers, sink));
         let rpc = match cfg.rpc {
-            Some(l) => Some(crate::rpc::serve(l, tx.clone(), cfg.web_dir)?),
+            Some(l) => Some(crate::rpc::serve(l, tx.clone(), cfg.web_dir, checked)?),
             None => None,
         };
         let rpc_addr = rpc.as_ref().map(|r| r.addr);
@@ -171,16 +188,39 @@ impl Node {
             .name("core".into())
             .spawn(move || {
                 node.poll();
+                // Incoming transactions (clients' and peers') wait behind consensus and sync
+                // messages: a flood of them must not delay the votes that empty the mempool.
+                let mut backlog: VecDeque<Event> = VecDeque::new();
                 loop {
-                    let wait = node.timers.peek().map_or(Duration::from_secs(3600), |Reverse((t, _))| {
-                        t.saturating_duration_since(Instant::now())
-                    });
-                    match rx.recv_timeout(wait) {
-                        Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(ev) => node.on_event(ev),
-                        Err(RecvTimeoutError::Timeout) => {}
+                    let fresh = if backlog.is_empty() {
+                        let wait = node.timers.peek().map_or(Duration::from_secs(3600), |Reverse((t, _))| {
+                            t.saturating_duration_since(Instant::now())
+                        });
+                        match rx.recv_timeout(wait) {
+                            Ok(ev) => Some(ev),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.try_recv() {
+                            Ok(ev) => Some(ev),
+                            Err(mpsc::TryRecvError::Empty) => None,
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    };
+                    match fresh {
+                        Some(Event::Stop) => break,
+                        Some(ev @ (Event::Rpc { .. } | Event::PeerTxs(_))) => backlog.push_back(ev),
+                        Some(ev) => node.on_event(ev),
+                        // Nothing else waiting: the oldest queued transactions.
+                        None => {
+                            if let Some(ev) = backlog.pop_front() {
+                                node.on_event(ev);
+                            }
+                        }
                     }
                     node.fire_timers();
+                    node.flush_outbox();
                 }
                 if let Some(r) = rpc {
                     r.stop();
@@ -213,12 +253,29 @@ impl Node {
                 self.peer_heights.remove(&conn);
             }
             Event::Net(NetEvent::Message { conn, msg }) => self.on_message(conn, msg),
-            Event::Rpc { body, reply } => {
-                let resp = crate::rpc::handle(self, &body);
+            Event::Rpc { request, sent, reply } => {
+                let resp = crate::rpc::handle_parsed(self, request, sent);
                 let _ = reply.send(resp);
+            }
+            Event::PeerTxs(txs) => {
+                let mut new = false;
+                for tx in txs {
+                    new |= self.chain.admit(tx, false, true).is_ok();
+                }
+                if new {
+                    self.on_new_tx();
+                }
             }
             Event::Inspect(f) => f(self),
             Event::Stop => {}
+        }
+        self.flush_outbox();
+    }
+
+    fn flush_outbox(&mut self) {
+        if !self.outbox.is_empty() {
+            let txs = std::mem::take(&mut self.outbox);
+            self.broadcast(&Message::Txs(txs));
         }
     }
 
@@ -237,8 +294,14 @@ impl Node {
 
     /// Accepts a transaction from a client and relays it to the peers.
     pub fn submit(&mut self, tx: Transaction, preflight: bool) -> Result<btcf_runtime::Signature, TxError> {
-        let sig = self.chain.submit(tx.clone(), preflight)?;
-        self.broadcast(&Message::Tx(Box::new(tx)));
+        self.submit_checked(tx, preflight, false)
+    }
+
+    /// [`Node::submit`]; `verified`: its ed25519 signatures were checked already. The relay leaves
+    /// with the other transactions accepted during the same event.
+    pub fn submit_checked(&mut self, tx: Transaction, preflight: bool, verified: bool) -> Result<btcf_runtime::Signature, TxError> {
+        let sig = self.chain.admit(tx.clone(), preflight, verified)?;
+        self.outbox.push(tx);
         self.on_new_tx();
         Ok(sig)
     }
@@ -308,6 +371,15 @@ impl Node {
             }
             Message::Tx(tx) => {
                 if self.chain.submit(*tx, false).is_ok() {
+                    self.on_new_tx();
+                }
+            }
+            Message::Txs(txs) => {
+                let mut new = false;
+                for tx in txs {
+                    new |= self.chain.submit(tx, false).is_ok();
+                }
+                if new {
                     self.on_new_tx();
                 }
             }
@@ -433,8 +505,20 @@ impl Node {
                 }
                 Output::Decide { block, certificate } => {
                     let h = block.header.height;
-                    match self.chain.apply_finalized(block, certificate) {
+                    let (n, t) = (block.txs.len(), Instant::now());
+                    match self.chain.apply_finalized(Arc::unwrap_or_clone(block), certificate) {
                         Ok(()) => {
+                            if self.trace {
+                                eprintln!(
+                                    "[{}] block {h}: {n} txs, round {}, height took {:?}, applied in {:?}, {:?} since the previous, mempool {}",
+                                    &self.key.pubkey().to_string()[..4],
+                                    self.consensus.round(),
+                                    self.height_started.elapsed(),
+                                    t.elapsed(),
+                                    self.last_decided.elapsed(),
+                                    self.chain.mempool_len()
+                                );
+                            }
                             self.finality_ms.push_back(self.height_started.elapsed().as_millis() as u64);
                             if self.finality_ms.len() > 100 {
                                 self.finality_ms.pop_front();

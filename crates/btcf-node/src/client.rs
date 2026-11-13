@@ -86,6 +86,30 @@ impl RpcClient {
         Signature::from_str(v.as_str().ok_or("no signature")?).map_err(|e| format!("{e:?}"))
     }
 
+    /// Sends several transactions in one JSON-RPC batch: one result per transaction, in order.
+    pub fn send_batch(&self, txs: &[Transaction], skip_preflight: bool) -> Result<Vec<Result<Signature, String>>, String> {
+        let calls: Vec<Value> = txs
+            .iter()
+            .enumerate()
+            .map(|(i, tx)| {
+                let data = base64::engine::general_purpose::STANDARD.encode(bincode::serialize(tx).expect("a transaction always encodes"));
+                json!({"jsonrpc": "2.0", "id": i, "method": "sendTransaction", "params": [data, {"encoding": "base64", "skipPreflight": skip_preflight}]})
+            })
+            .collect();
+        let v: Value = serde_json::from_str(&self.post(&Value::Array(calls).to_string())?).map_err(|e| e.to_string())?;
+        let answers = v.as_array().ok_or("not a batch response")?;
+        if answers.len() != txs.len() {
+            return Err("batch response of another length".into());
+        }
+        Ok(answers
+            .iter()
+            .map(|a| match (a.get("result").and_then(Value::as_str), a.get("error")) {
+                (Some(s), _) => Signature::from_str(s).map_err(|e| format!("{e:?}")),
+                (None, e) => Err(e.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("error").to_owned()),
+            })
+            .collect())
+    }
+
     /// Status of a transaction: `None` while not finalized, else `Ok` or the failure reason.
     pub fn status(&self, sig: &Signature) -> Result<Option<Result<(), String>>, String> {
         let v = self.call("getSignatureStatuses", json!([[sig.to_string()]]))?;

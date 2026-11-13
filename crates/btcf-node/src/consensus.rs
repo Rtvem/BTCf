@@ -11,6 +11,7 @@
 //! broadcast, timeouts to schedule and decisions. It knows nothing about sockets or clocks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use btcf_runtime::{Hash, Pubkey};
 
@@ -45,7 +46,8 @@ pub enum Timeout {
 pub enum Output {
     Broadcast(Message),
     Schedule { timeout: Timeout, height: u64, round: u32, after_ms: u64 },
-    Decide { block: Block, certificate: Certificate },
+    /// The block is shared with the proposals it came in: nothing copies its transactions.
+    Decide { block: Arc<Block>, certificate: Certificate },
 }
 
 /// Timeout durations: `base + round × increment`, in milliseconds.
@@ -76,8 +78,8 @@ pub struct Consensus {
     height: u64,
     round: u32,
     step: Step,
-    locked: Option<(u32, Block)>,
-    valid: Option<(u32, Block)>,
+    locked: Option<(u32, Arc<Block>)>,
+    valid: Option<(u32, Arc<Block>)>,
     decided: bool,
     proposals: BTreeMap<u32, Proposal>,
     /// `(round, kind)` → validator → voted block (None = nil), with the signature.
@@ -225,7 +227,14 @@ impl Consensus {
     pub fn on_timeout(&mut self, timeout: Timeout, height: u64, round: u32, app: &mut dyn App) -> Vec<Output> {
         let mut out = Vec::new();
         if timeout == Timeout::Rebroadcast && height == self.height && !self.decided {
-            out.extend(self.own.iter().cloned().map(Output::Broadcast));
+            // A proposal a quorum prevoted for has reached the validators who can decide it (a late
+            // one gets the block by sync): only the votes are worth re-sending, not the block.
+            let q = self.quorum();
+            let resend = self.own.iter().filter(|m| match m {
+                Message::Proposal(p) => self.count(p.round, VoteKind::Prevote, Some(Some(p.block.hash()))) < q,
+                _ => true,
+            });
+            out.extend(resend.cloned().map(Output::Broadcast));
             out.push(Output::Schedule { timeout, height, round, after_ms: self.timeouts.rebroadcast });
             return out;
         }
@@ -250,7 +259,7 @@ impl Consensus {
         if self.proposer(self.height, round) == self.key.pubkey() {
             let (valid_round, block) = match &self.valid {
                 Some((r, b)) => (Some(*r), b.clone()),
-                None => (None, app.build(self.height)),
+                None => (None, Arc::new(app.build(self.height))),
             };
             let p = Proposal::new(&self.key, self.chain, self.height, round, valid_round, block);
             self.proposals.insert(round, p.clone());
@@ -334,6 +343,12 @@ impl Consensus {
                     .map(|v| Precommit { validator: v.validator, signature: v.signature, pq_signature: v.pq_signature.clone() })
                     .collect();
                 self.decided = true;
+                // Nothing at this height is needed any more (re-sending stops once decided), and
+                // the block, held only by the decision, goes to the chain without a copy.
+                self.proposals.clear();
+                self.own.clear();
+                self.locked = None;
+                self.valid = None;
                 let certificate = Certificate { height: self.height, round: r, block: id, votes };
                 out.push(Output::Decide { block, certificate });
                 return true;
