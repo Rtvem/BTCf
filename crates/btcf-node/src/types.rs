@@ -85,9 +85,16 @@ pub struct Block {
     pub txs: Vec<Transaction>,
 }
 
+impl BlockHeader {
+    /// The block's hash: it commits to the transactions through `tx_root`.
+    pub fn hash(&self) -> Hash {
+        sha256(&[b"btcf-block-v1", &encode(self)])
+    }
+}
+
 impl Block {
     pub fn hash(&self) -> Hash {
-        sha256(&[b"btcf-block-v1", &encode(&self.header)])
+        self.header.hash()
     }
 
     pub fn tx_root(txs: &[Transaction]) -> Hash {
@@ -168,6 +175,72 @@ impl Proposal {
     pub fn verify(&self, pq_keys: &PqKeys) -> bool {
         let msg = Self::payload(&self.chain, self.height, self.round, self.valid_round, &self.block.hash());
         hybrid_ok(&self.proposer, &msg, &self.signature, &self.pq_signature, pq_keys)
+    }
+
+    /// The same proposal with each transaction replaced by its first signature.
+    pub fn compact(&self) -> CompactProposal {
+        CompactProposal {
+            chain: self.chain,
+            height: self.height,
+            round: self.round,
+            valid_round: self.valid_round,
+            header: self.block.header.clone(),
+            ids: self.block.txs.iter().map(|tx| tx.signatures.first().copied().unwrap_or_default()).collect(),
+            proposer: self.proposer,
+            signature: self.signature,
+            pq_signature: self.pq_signature.clone(),
+        }
+    }
+}
+
+/// A proposal sent without its transactions, which the validators already received from the
+/// relay: `ids[i]` is the first signature of transaction `i`. The proposer's signature covers the
+/// header, whose `tx_root` commits to the transactions, so a receiver that rebuilds the block from
+/// its mempool gets exactly the proposed block or a block that fails `tx_root` (see
+/// [`CompactProposal::rebuild`]). Missing transactions are asked from the sender
+/// ([`Message::GetBlockTxs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactProposal {
+    pub chain: Hash,
+    pub height: u64,
+    pub round: u32,
+    pub valid_round: Option<u32>,
+    pub header: BlockHeader,
+    pub ids: Vec<Signature>,
+    pub proposer: Pubkey,
+    pub signature: Signature,
+    pub pq_signature: Vec<u8>,
+}
+
+impl CompactProposal {
+    pub fn block_hash(&self) -> Hash {
+        self.header.hash()
+    }
+
+    /// The proposer's signatures, checked before any work on the transactions.
+    pub fn verify(&self, pq_keys: &PqKeys) -> bool {
+        let msg = Proposal::payload(&self.chain, self.height, self.round, self.valid_round, &self.block_hash());
+        hybrid_ok(&self.proposer, &msg, &self.signature, &self.pq_signature, pq_keys)
+    }
+
+    /// The full proposal, if `txs` are the transactions the ids name and they match `tx_root`.
+    pub fn rebuild(&self, txs: Vec<Transaction>) -> Option<Proposal> {
+        if txs.len() != self.ids.len()
+            || txs.iter().zip(&self.ids).any(|(tx, id)| tx.signatures.first() != Some(id))
+            || Block::tx_root(&txs) != self.header.tx_root
+        {
+            return None;
+        }
+        Some(Proposal {
+            chain: self.chain,
+            height: self.height,
+            round: self.round,
+            valid_round: self.valid_round,
+            block: Arc::new(Block { header: self.header.clone(), txs }),
+            proposer: self.proposer,
+            signature: self.signature,
+            pq_signature: self.pq_signature.clone(),
+        })
     }
 }
 
@@ -257,6 +330,31 @@ mod tests {
         stripped.pq_signature.clear();
         assert!(!stripped.verify(&keys));
     }
+
+    #[test]
+    fn a_compact_proposal_rebuilds_only_the_proposed_block() {
+        let id = Identity::from(Keypair::new_from_array([3; 32]));
+        let payer = Keypair::new_from_array([4; 32]);
+        let txs: Vec<Transaction> = (0..3u8)
+            .map(|i| {
+                let ix = solana_instruction::Instruction::new_with_bytes(payer.pubkey(), &[i], vec![]);
+                Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], Hash::default())
+            })
+            .collect();
+        let header = BlockHeader { height: 5, parent: Hash::default(), timestamp: 0, producer: id.pubkey(), tx_root: Block::tx_root(&txs), state_hash: Hash::default() };
+        let p = Proposal::new(&id, Hash::default(), 5, 0, None, Block { header, txs: txs.clone() });
+        let c = p.compact();
+        assert!(c.verify(&PqKeys::new()) && c.block_hash() == p.block.hash());
+        assert!(bincode::serialize(&c).unwrap().len() < bincode::serialize(&p).unwrap().len());
+        assert_eq!(c.rebuild(txs.clone()), Some(p.clone()));
+        let mut swapped = txs.clone();
+        swapped.swap(0, 1);
+        assert_eq!(c.rebuild(swapped), None, "order is part of the block");
+        assert_eq!(c.rebuild(txs[..2].to_vec()), None);
+        let mut forged = c.clone();
+        forged.header.timestamp = 1;
+        assert!(!forged.verify(&PqKeys::new()), "the signature covers the header");
+    }
 }
 
 /// Everything validators exchange.
@@ -277,4 +375,10 @@ pub enum Message {
     SnapshotPart { height: u64, index: u32, total: u32, bytes: Vec<u8> },
     /// Transactions accepted by the sender since its last such message, relayed in one frame.
     Txs(Vec<Transaction>),
+    /// A proposal whose transactions the receivers rebuild from their mempool.
+    CompactProposal(Box<CompactProposal>),
+    /// "Send me these transactions (by position) of the block with this hash."
+    GetBlockTxs { block: Hash, indices: Vec<u32> },
+    /// The answer: transactions of the block, with their positions.
+    BlockTxs { block: Hash, txs: Vec<(u32, Transaction)> },
 }

@@ -407,3 +407,41 @@ fn messages_lost_at_random_without_partition() {
         assert!(net.min_height() >= 20, "seed {seed}: only {} blocks", net.min_height());
     }
 }
+
+#[test]
+fn a_hundred_validators_decide_with_a_third_of_them_crashed() {
+    // n = 100, quorum 67: the chain survives 33 crashed validators and stops at 34.
+    for (crashed, live) in [(33usize, true), (34, false)] {
+        let mut b = all(100, Behaviour::Honest);
+        for i in 0..crashed {
+            b[i * 100 / crashed] = Behaviour::Crashed;
+        }
+        let mut net = Net::new(100, 5, b, false);
+        net.start();
+        net.run_until(if live { 15_000 } else { 5_000 });
+        net.assert_agreement();
+        if live {
+            assert!(net.min_height() >= 5, "only {} blocks", net.min_height());
+        } else {
+            assert_eq!(net.min_height(), 0, "no quorum, no block");
+        }
+    }
+}
+
+/// About 20 minutes: 100 nodes simulated in one thread, ML-DSA on every vote. Measured:
+/// 228 723 bytes for 67 hybrid precommits.
+#[test]
+#[ignore]
+fn a_hundred_hybrid_validators_certify_blocks() {
+    // Every vote also carries ML-DSA-65: the certificate holds 67 of them.
+    let mut net = Net::new(100, 9, all(100, Behaviour::Honest), true);
+    net.start();
+    net.run_until(3_000);
+    net.assert_agreement();
+    assert!(net.min_height() >= 2, "only {} blocks", net.min_height());
+    let cert = net.apps[0].certs.last().unwrap();
+    assert!(cert.votes.len() >= 67);
+    let bytes = bincode::serialize(cert).unwrap().len();
+    eprintln!("certificate of {} hybrid precommits: {bytes} bytes", cert.votes.len());
+    assert!(bytes < 400_000);
+}

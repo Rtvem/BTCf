@@ -116,10 +116,10 @@ impl Chain {
     }
 }
 
+/// The compressed secp256k1 key of secret `[i; 32]`.
 fn btc_key(i: u8) -> [u8; 33] {
-    let mut k = [i; 33];
-    k[0] = 2;
-    k
+    let secret = secp256k1::SecretKey::from_slice(&[i; 32]).unwrap();
+    secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::signing_only(), &secret).serialize()
 }
 
 fn keys(k: &[Keypair]) -> Vec<Pubkey> {
@@ -495,6 +495,16 @@ fn a_seated_candidate_brings_its_bitcoin_key_into_the_reserve_multisig() {
     }
     // After a year: the Bitcoin key is accepted, and the next epoch change seats the candidate.
     c.advance_to(T0 + VOTE_AFTER + 10);
+    // Not a compressed curve point, or a genesis validator's key with the other parity (same x
+    // coordinate, hence the same key in the Taproot leaf): refused.
+    let mut tagged = btc_key(9);
+    tagged[0] = 4;
+    let mut twin = btc_key(1);
+    twin[0] ^= 1;
+    for bad in [tagged, twin, btc_key(2)] {
+        let tx = c.pq_tx(&[ix::declare_signer(&alice.pubkey(), bad)], &[&alice], &[(&alice, &pq)]);
+        assert!(c.run(&tx).unwrap().status.is_err());
+    }
     let tx = c.pq_tx(&[ix::declare_signer(&alice.pubkey(), btc_key(9))], &[&alice], &[(&alice, &pq)]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
     assert!(!c.rt.bank().validators().contains_key(&alice.pubkey()));

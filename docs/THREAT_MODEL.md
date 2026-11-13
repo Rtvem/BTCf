@@ -6,9 +6,9 @@ Il ne remplace pas un audit.
 ## Ce que le système est
 
 BTCf est sa propre chaîne. Solana fournit le format des transactions et l’idée de comptes verrouillés, pas le réseau
-ni les validateurs. Une fédération d’au plus 16 validateurs produit les blocs (BFT, quorum `q = floor(2n/3)+1`) et
-cosigne la réserve Bitcoin (même seuil, multisignature P2WSH). Les clés Bitcoin ne sont pas rassemblées : chaque
-validateur signe depuis son propre pont.
+ni les validateurs. Une fédération d’au plus 100 validateurs produit les blocs (BFT, quorum `q = floor(2n/3)+1`) et
+cosigne la réserve Bitcoin (même seuil, feuille tapscript `OP_CHECKSIGADD` d’une sortie Taproot dont la clé interne
+est inutilisable). Les clés Bitcoin ne sont pas rassemblées : chaque validateur signe depuis son propre pont.
 
 ## Hypothèse de confiance
 
@@ -53,7 +53,13 @@ validateur signe depuis son propre pont.
 - Le journal de l’observateur peut perdre une livraison si le processus meurt après l’écriture et avant le retour.
   Les ponts s’appuient sur l’état de la chaîne (déjà crédité ou non), pas sur un rejeu aveugle.
 - Les frais de retrait Bitcoin sont fixés par la configuration, pas estimés. Un frais trop bas peut laisser un retrait
-  non confirmé jusqu’à ce que la fédération le constate.
+  non confirmé jusqu’à ce que la fédération le constate. Les ponts refusent de construire un paiement sous 1 sat/vB
+  ou au-dessus du poids standard (400 000 unités : une cinquantaine d’entrées à 100 validateurs). Le déplacement de
+  la réserve vers un nouveau multisig est une seule transaction : au-delà de ce nombre d’UTXO, il échoue et la
+  réserve doit d’abord être consolidée (non automatisé).
+- Une clé Bitcoin déclarée par un candidat doit être un point valide de secp256k1 dont la coordonnée x n’est celle
+  d’aucune autre clé de validateur ; sinon la chaîne la refuse (une seule clé invalide rendrait le multisig suivant
+  impossible à construire).
 - L’interface garde une clé de test dans le navigateur. Ce n’est pas un portefeuille matériel, et la page ne doit pas
   être servie hors du nœud local.
 - zBTCf n’existe pas. Les soldes et les transferts sont publics. Voir `docs/research/zbtcf.md`.
@@ -79,10 +85,15 @@ Un ordinateur quantique assez grand casserait ed25519 et secp256k1 (algorithme d
 
 Limites, à ne pas confondre avec une protection :
 
-- **Bitcoin n’a pas de signature post-quantique.** La caisse est un multisig secp256k1 (P2WSH). Tant que Bitcoin
-  n’adopte pas un tel schéma (BIP-360 n’est qu’une proposition), la réserve est aussi exposée que n’importe quel
-  bitcoin. Le P2WSH cache les clés publiques jusqu’à la dépense : une sortie jamais dépensée ne les révèle pas, une
-  sortie dépensée oui.
+- **Bitcoin n’a pas de signature post-quantique.** La caisse est un multisig secp256k1. Tant que Bitcoin n’adopte
+  pas un tel schéma (BIP-360 n’est qu’une proposition), la réserve est aussi exposée que n’importe quel bitcoin.
+- **Compromis du passage à Taproot** (nécessaire au-delà de 20 validateurs : `OP_CHECKMULTISIG` en P2WSH s’arrête
+  là). Une sortie P2TR publie sa clé de sortie `Q` dès sa création. Un attaquant quantique qui calcule le logarithme
+  discret de `Q` dépense par le chemin de clé, sans aucune signature de validateur : il lui faut **une** clé à
+  casser, contre **`q`** avec l’ancien P2WSH (dont les clés n’étaient visibles qu’après la première dépense, et
+  toutes les sorties de la caisse partagent le même script). C’est un recul face à un ordinateur quantique, pas face
+  à un attaquant classique. La feuille seule (clé interne NUMS, une seule feuille) correspond à ce que propose
+  BIP-360 (sorties sans chemin de clé) : si Bitcoin l’adopte, la même feuille pourra y migrer sans changer de règle.
 - Un compte qui n’a pas enregistré de clé ML-DSA reste protégé par ed25519 seul.
 - Les clés et signatures sont grosses (1 952 et 3 309 octets) : une transaction hybride fait environ 5 Ko (limite
   12 Ko), un certificat de bloc environ 3,3 Ko par validateur signataire. C’est pourquoi une chaîne inactive ne
@@ -132,6 +143,13 @@ Chaque raccourci garde la même vérification ; seul le travail répété dispar
   bloc plus gros est refusé (« too many bytes »).
 - **Renvois** : une proposition déjà soutenue par un quorum de prévotes n’est plus renvoyée, seuls les votes le
   sont. Un nœud qui l’a manquée reçoit le bloc par la synchronisation une fois décidé.
+- **Propositions compactes** : une proposition porte l’en-tête et la première signature de chaque transaction
+  (64 octets au lieu de 215 pour un transfert ed25519, 5 Ko pour une transaction hybride) : 512 Ko au lieu de 1,7 Mo
+  pour 8 000 transferts. Le destinataire vérifie d’abord la signature du proposeur (un pair quelconque ne peut pas lui
+  faire parcourir sa mempool), reconstruit le bloc depuis sa mempool, et demande au pair les transactions qui lui
+  manquent. Le bloc reconstruit doit redonner le `tx_root` de l’en-tête signé, sinon il est écarté ; ses
+  transactions jamais vues sont vérifiées comme celles de tout bloc. Le pire cas (personne n’a les transactions)
+  coûte un aller-retour de plus, pas de sécurité.
 
 ## Réseaux
 

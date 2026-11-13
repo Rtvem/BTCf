@@ -300,16 +300,16 @@ impl Shared {
             payout_sats: total,
             fee_sats: self.cfg.withdrawal_fee_sats,
             max_fee_sats: self.cfg.withdrawal_fee_sats,
-            destination: target.reserve_script().map_err(e)?.to_p2wsh(),
+            destination: target.reserve_script_pubkey().map_err(e)?,
         })
     }
 
-    /// Scripts (P2WSH outputs) of federation `fed` with the recipient each one commits to.
+    /// Scripts (P2TR outputs) of federation `fed` with the recipient each one commits to.
     fn scripts(&self, fed: &Federation, recipients: &BTreeSet<Pubkey>) -> Result<BTreeMap<ScriptBuf, [u8; 32]>> {
         let mut m = BTreeMap::new();
-        m.insert(fed.reserve_script().map_err(e)?.to_p2wsh(), [0u8; 32]);
+        m.insert(fed.reserve_script_pubkey().map_err(e)?, [0u8; 32]);
         for r in recipients {
-            m.insert(fed.script(r.to_bytes()).map_err(e)?.to_p2wsh(), r.to_bytes());
+            m.insert(fed.script_pubkey(r.to_bytes()).map_err(e)?, r.to_bytes());
         }
         Ok(m)
     }
@@ -433,14 +433,19 @@ impl Shared {
 
     /// The input of `tx` spends a script of one of `feds`.
     fn spends_from(input: &btcf_bitcoin::bitcoin::TxIn, feds: &[&Federation]) -> Result<()> {
-        let ws = input.witness.last().ok_or("input without witness")?;
-        // A federation witness script starts with a 32-byte push of the recipient.
-        if ws.len() < 33 || ws[0] != 32 {
+        // A script-path spend reveals the leaf; a federation leaf starts with a 32-byte push of
+        // the recipient. The leaf alone identifies the federation: its keys are in it.
+        let leaf = input.witness.taproot_leaf_script().ok_or("input not a script-path spend")?;
+        if leaf.version != btcf_bitcoin::bitcoin::taproot::LeafVersion::TapScript {
             return Err("input not from a federation script".into());
         }
-        let recipient: [u8; 32] = ws[1..33].try_into().unwrap();
+        let leaf = leaf.script.as_bytes();
+        if leaf.len() < 33 || leaf[0] != 32 {
+            return Err("input not from a federation script".into());
+        }
+        let recipient: [u8; 32] = leaf[1..33].try_into().unwrap();
         for fed in feds {
-            if fed.script(recipient).map_err(e)?.as_bytes() == ws {
+            if fed.leaf(recipient).map_err(e)?.as_bytes() == leaf {
                 return Ok(());
             }
         }
@@ -474,7 +479,7 @@ impl Shared {
             return Err(format!("{conf} confirmations"));
         }
         let tx: BtcTransaction = self.btc.transaction(*txid).map_err(e)?;
-        let to = target.reserve_script().map_err(e)?.to_p2wsh();
+        let to = target.reserve_script_pubkey().map_err(e)?;
         let [out] = &tx.output[..] else { return Err("a reserve move has exactly one output".into()) };
         if out.script_pubkey != to {
             return Err("does not pay the new multisig".into());
@@ -598,9 +603,9 @@ impl Bridge {
     fn deposits(&mut self, view: &View) -> Result<()> {
         let s = self.shared.clone();
         // Mints pay the current reserve, or during a move the new one.
-        let mut reserves = vec![view.custody.reserve_script().map_err(e)?.to_p2wsh()];
+        let mut reserves = vec![view.custody.reserve_script_pubkey().map_err(e)?];
         if let Some((next, _)) = &view.target {
-            reserves.push(next.reserve_script().map_err(e)?.to_p2wsh());
+            reserves.push(next.reserve_script_pubkey().map_err(e)?);
         }
         let scripts: BTreeMap<ScriptBuf, [u8; 32]> = reserves.iter().map(|r| (r.clone(), [0u8; 32])).collect();
         if scripts != self.watched || self.watcher.is_none() {
@@ -697,7 +702,7 @@ impl Bridge {
                 Err(x) => self.note(format!("peer refused to co-sign ({method}): {x}")),
             }
         }
-        let signed = parts.iter().filter(|p| p.inputs.first().is_some_and(|i| !i.partial_sigs.is_empty())).count();
+        let signed = parts.iter().filter(|p| p.inputs.first().is_some_and(|i| !i.tap_script_sigs.is_empty())).count();
         if signed < fed.threshold as usize {
             return Err(format!("{signed} of {} signatures", fed.threshold));
         }

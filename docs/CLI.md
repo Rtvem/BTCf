@@ -47,7 +47,7 @@ btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json \
 
 | Option `genesis` | Défaut | Rôle |
 |---|---|---|
-| `--validators N` | 4 | nombre de validateurs, de 1 à 16 |
+| `--validators N` | 4 | nombre de validateurs, de 1 à 100 |
 | `--out DIR` | `.localnet` | répertoire de sortie |
 | `--fee N` | 1000 | frais réseau par signature, en fsat |
 

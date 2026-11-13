@@ -19,6 +19,8 @@ solana-transaction = { version = "6", features = ["serde", "verify"] }
 solana-instruction = { version = "4", features = ["serde"] }
 # ML-DSA (NIST FIPS 204) post-quantum signatures, pure Rust, MIT OR Apache-2.0.
 fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+# Only to check that a declared Bitcoin key is a curve point (the same crate the bridge signs with). CC0.
+secp256k1 = { version = "0.29", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1.3"
 sha2 = "0.10"

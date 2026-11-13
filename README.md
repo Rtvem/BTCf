@@ -1,8 +1,8 @@
 # BTCf
 
 BTCf est une chaîne indépendante dont l'unique actif circulant, le BTCf, est une part d'une réserve de bitcoins.
-La réserve est une adresse multisignature des validateurs : aucun ne peut la dépenser seul et sa clé n'est jamais
-reconstituée. La chaîne n'a pas d'émetteur ni d'opérateur ; elle est tenue par ses validateurs.
+La réserve est une adresse multisignature des validateurs (Taproot, jusqu'à 100 clés) : aucun ne peut la dépenser
+seul et sa clé n'est jamais reconstituée. La chaîne n'a pas d'émetteur ni d'opérateur ; elle est tenue par ses validateurs.
 
 - **BTCf** : la monnaie de la chaîne. Tous les frais se paient en BTCf.
 - **sBTCf** : les parts de staking (pool BTCf).
@@ -62,21 +62,36 @@ caisse change donc : `btcf mint-info` la lit sur la chaîne.
 validateurs ont chacun une clé ML-DSA indépendante dès la genèse ; propositions, votes, certificats de bloc et
 attestations des ponts portent les deux signatures. Un compte enregistre la sienne avec `btcf pq-register` ; ensuite
 ed25519 seul ne signe plus pour lui. Un candidat validateur doit l'avoir fait avant `join`. Bitcoin, lui, n'a pas
-encore de signature post-quantique : la caisse reste un multisig secp256k1 (voir `docs/THREAT_MODEL.md`).
+encore de signature post-quantique : la caisse reste un multisig secp256k1. Elle est en Taproot, seule façon de
+dépasser 20 clés, et Taproot expose une clé de sortie : face à un ordinateur quantique, c'est moins bien que l'ancien
+P2WSH (voir `docs/THREAT_MODEL.md`).
+
+**Validateurs : jusqu'à 100.** Quorum `floor(2n/3)+1` (67 sur 100). La caisse Bitcoin est une sortie Taproot dont
+seule une feuille `OP_CHECKSIGADD` (BIP 342) dépense : Bitcoin Core a accepté et miné une dépense 67-sur-100 dans
+les tests (`crates/btcf-bitcoin/tests/regtest.rs`, 8 200 unités de poids par entrée). Le consensus à 100 validateurs,
+dont 33 arrêtés, est vérifié en simulation (`crates/btcf-node/tests/consensus.rs`). Au-delà de 100, le coût vient
+des votes post-quantiques (3,3 Ko chacun, de chaque validateur vers chaque autre) : environ 66 Mo échangés par bloc
+à 100 validateurs, sans agrégation possible avec ML-DSA.
 
 **Blocs.** Finalité BFT en un bloc (au plus 8 000 transactions et 8 Mo). Une hauteur ne démarre que s'il y a des
 transactions (sinon un bloc vide par minute, pour montrer que le réseau vit) : une chaîne inactive ne grossit presque
 pas. Pour aller vite sans rien vérifier de moins : hash d'état incrémental (seuls les comptes modifiés sont
 rehachés), copie d'état en O(1), signatures vérifiées en parallèle hors du fil de consensus et une seule fois par
-nœud, blocs partagés au lieu d'être copiés, lots JSON-RPC (`docs/RPC.md`).
+nœud, blocs partagés au lieu d'être copiés, lots JSON-RPC (`docs/RPC.md`). Les propositions voyagent compactes :
+l'en-tête et la première signature de chaque transaction, que les validateurs ont déjà reçue du relais ; ils
+reconstruisent le bloc depuis leur mempool et ne demandent au proposeur que ce qui leur manque.
 
 Mesure locale, tout sur un seul portable (Ryzen 5 5500U, 6 cœurs, WSL 2,8 Go), clients compris, 32 000 transferts
 ed25519 envoyés par lots de 250 :
 
 | Validateurs | Finalisées par seconde |
 |---|---|
-| 1 | environ 12 000 |
-| 4, sur les mêmes cœurs (chacun vérifie et exécute tout) | 1 700 à 5 200 selon la charge du portable (partagé avec d'autres programmes) |
+| 1 | environ 16 000 |
+| 4, sur les mêmes cœurs (chacun vérifie et exécute tout) | 4 500 à 6 200 (et jusqu'à 1 700 quand d'autres programmes chargent le portable) |
+
+Ces chiffres sont meilleurs que ceux de la version précédente (12 000 et 1 700 à 5 200), mais la machine était moins
+chargée : la part des propositions compactes dans le gain n'est pas isolée. Ce qu'elles changent sûrement, c'est
+la taille d'un bloc de 8 000 transferts sur le réseau : 512 Ko au lieu de 1,7 Mo, envoyés à chaque validateur.
 
 Commande : `BTCF_VALIDATORS=4 BTCF_PER_SENDER=1000 cargo test --release -p btcf-node --test network throughput --
 --ignored --nocapture` (`BTCF_TRACE=1` détaille chaque bloc).
@@ -84,7 +99,7 @@ Commande : `BTCF_VALIDATORS=4 BTCF_PER_SENDER=1000 cargo test --release -p btcf-
 **Et Solana ?** La comparaison à nombre égal de validateurs n'a pas encore été faite : il faut lancer un validateur
 Solana (Agave) sur la même machine, avec la même charge. Ces chiffres ne permettent donc pas de dire que BTCf est
 plus rapide que Solana. Ils ne viennent pas non plus d'un vrai réseau : 4 validateurs sur un portable se disputent
-les mêmes cœurs. Enfin, BTCf a au plus 16 validateurs, bien moins qu'un réseau Solana public.
+les mêmes cœurs. Enfin, BTCf a au plus 100 validateurs, bien moins qu'un réseau Solana public.
 
 **Pas de rechargement de toute l'histoire.** Comme Kaspa, un nœud écrit un instantané de l'état tous les 1024 blocs,
 lié au hash du bloc. Au redémarrage, il le charge et ne rejoue que les blocs suivants. `--prune` efface les blocs
@@ -133,14 +148,16 @@ Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isol�
 
 Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validateurs :
 
-- 108 tests Rust du workspace (plus 2 mesures lancées à la main), modèle de référence Python, 35 tests du SDK :
-  verts ; parcours navigateur
+- 112 tests Rust du workspace (plus 3 lancés à la main : 2 mesures de débit et le consensus hybride à 100
+  validateurs, environ 20 minutes), modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
   (`apps/web/e2e.mjs`) : émission, transfert, staking, rachat, candidature de validateur ;
-- de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`) : émission par une
-  transaction, rachat payé par le multisig, départ d'un validateur, déplacement de la réserve vers le multisig
+- de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`), caisse Taproot : émission par
+  une transaction, rachat payé par le multisig, départ d'un validateur, déplacement de la réserve vers le multisig
   3-sur-3 des autres, puis rachat et émission sur la nouvelle adresse, réserve Bitcoin égale aux comptes ;
-- 1 700 à 5 200 transferts finalisés par seconde avec 4 validateurs sur la même machine selon sa charge, environ
-  12 000 avec un seul (voir « Blocs ») ; finalité médiane d'environ 370 ms sur le réseau local au repos ;
+- 100 validateurs : dépense 67-sur-100 acceptée et minée par Bitcoin Core ; consensus simulé avec 33 validateurs
+  arrêtés (décide) et 34 (s'arrête sans fourche) ; certificat de 67 signatures hybrides : 228 723 octets ;
+- 4 500 à 6 200 transferts finalisés par seconde avec 4 validateurs sur la même machine, environ 16 000 avec un
+  seul (voir « Blocs ») ; finalité médiane d'environ 370 ms sur le réseau local au repos ;
 - chaîne au repos : un bloc vide par minute, environ 0,7 Mo par jour (calculé d'après la taille des
   enregistrements : 157 octets par bloc vide, plus un certificat ML-DSA d'environ 10 Ko tous les 32 blocs ; 15 Mo par
   jour en v0.2, qui gardait un certificat par bloc) ;
@@ -148,7 +165,10 @@ Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validat
 
 **Limites connues** : non audité ; Signet configuré (`start_height`) mais pas encore testé, mainnet refusé ;
 pas de slashing (par conception, la mise est rendue au départ) ; la caisse Bitcoin reste un multisig secp256k1,
-non post-quantique ; débit mesuré sur une seule machine, pas sur un réseau réel.
+non post-quantique, et Taproot expose sa clé de sortie ; débit mesuré sur une seule machine, pas sur un réseau
+réel ; 100 validateurs vérifiés en simulation, pas sur 100 machines ; au-delà d'une cinquantaine d'UTXO à 100
+validateurs, le déplacement de la réserve dépasse le poids standard d'une transaction Bitcoin (consolidation non
+automatisée).
 
 ## Licence
 

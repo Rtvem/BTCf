@@ -196,3 +196,62 @@ fn run_conn(
     })?;
     Ok(done_rx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Block, BlockHeader, Identity, Proposal};
+    use btcf_runtime::{Hash, Keypair, Signer, Transaction};
+
+    /// Random and mutated frames from a peer: refused or decoded, never a panic or an allocation
+    /// beyond the frame. Mutation-based random testing, not coverage-guided fuzzing.
+    #[test]
+    fn malformed_frames_are_refused_without_panic() {
+        let id = Identity::from(Keypair::new_from_array([7; 32]));
+        let payer = Keypair::new_from_array([8; 32]);
+        let ix = solana_instruction::Instruction::new_with_bytes(payer.pubkey(), &[1, 2, 3], vec![]);
+        let tx = Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], Hash::default());
+        let header = BlockHeader { height: 3, parent: Hash::default(), timestamp: 9, producer: id.pubkey(), tx_root: Block::tx_root(&[tx.clone()]), state_hash: Hash::default() };
+        let proposal = Proposal::new(&id, Hash::default(), 3, 0, None, Block { header, txs: vec![tx.clone()] });
+        let valid: Vec<Vec<u8>> = [
+            Message::CompactProposal(Box::new(proposal.compact())),
+            Message::Proposal(Box::new(proposal)),
+            Message::Txs(vec![tx.clone(), tx]),
+            Message::GetBlockTxs { block: Hash::default(), indices: vec![0, 5] },
+            Message::SyncRequest { from: 4 },
+        ]
+        .iter()
+        .map(|m| encode(m).to_vec())
+        .collect();
+        for frame in &valid {
+            assert!(read_frame(&mut &frame[..]).is_ok());
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..50_000 {
+            let mut frame = if i % 3 == 0 {
+                let len = (next() % 600) as usize;
+                let mut f = (len as u32).to_le_bytes().to_vec();
+                f.extend((0..len).map(|_| next() as u8));
+                f
+            } else {
+                valid[i % valid.len()].clone()
+            };
+            // Flip, overwrite or cut a few bytes, the length prefix included.
+            for _ in 0..1 + next() % 4 {
+                let at = (next() as usize) % frame.len();
+                match next() % 3 {
+                    0 => frame[at] ^= 1 << (next() % 8),
+                    1 => frame[at] = next() as u8,
+                    _ => frame.truncate(at.max(4)),
+                }
+            }
+            let _ = read_frame(&mut &frame[..]);
+        }
+    }
+}

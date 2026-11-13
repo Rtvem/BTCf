@@ -30,7 +30,9 @@ pub const BPS_DEN: u64 = 10_000;
 /// Virtual shares/assets permanently present in the staking pool (anti-manipulation offset).
 pub const VIRTUAL_SHARES: u64 = 1_000_000;
 pub const VIRTUAL_ASSETS: u64 = 1_000_000;
-pub const MAX_VALIDATORS: usize = 16;
+/// Size of the validator set. Beyond it, a height costs more than 2n² post-quantum votes on the
+/// wire (3.3 KB each), and the reserve tapscript more than 100 Bitcoin signature checks.
+pub const MAX_VALIDATORS: usize = 100;
 /// Upper bound on conversion fees, in basis points.
 pub const MAX_FEE_BPS: u16 = 100;
 /// Upper bound on the unbonding delay (90 days).

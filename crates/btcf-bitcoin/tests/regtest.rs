@@ -83,7 +83,7 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
     rpc.call("generatetoaddress", json!([101, mining])).unwrap();
     let (fed, keys) = common::keys();
     let recipient = [7; 32];
-    let script = fed.script(recipient).unwrap();
+    let script = fed.script_pubkey(recipient).unwrap();
     let address = btcf_bitcoin::deposit_address(Network::Regtest, recipient, 2, &fed.keys).unwrap();
     let txid: Txid = val_string(
         wallet
@@ -96,7 +96,7 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
     let cfg = WatchConfig {
         confirmations: 3,
         minimum_sats: 10_000,
-        scripts: BTreeMap::from([(script.to_p2wsh(), recipient)]),
+        scripts: BTreeMap::from([(script.clone(), recipient)]),
         start_height: 0,
     };
     let state = dir.path().join("watcher.json");
@@ -120,7 +120,7 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
     rpc.call("reconsiderblock", json!([invalid])).unwrap();
     assert!(watcher.poll(&rpc).unwrap().is_empty());
     let proof = rpc
-        .proof_of_reserves(&[script.to_p2wsh(), fed.reserve_script().unwrap().to_p2wsh()])
+        .proof_of_reserves(&[script.clone(), fed.reserve_script_pubkey().unwrap()])
         .unwrap();
     assert!(proof.matches(100_000));
     let tx = rpc.transaction(txid).unwrap();
@@ -156,9 +156,57 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
     rpc.call("generatetoaddress", json!([1, mining])).unwrap();
     assert_eq!(rpc.transaction(sent).unwrap(), final_tx);
     let proof = rpc
-        .proof_of_reserves(&[script.to_p2wsh(), fed.reserve_script().unwrap().to_p2wsh()])
+        .proof_of_reserves(&[script.clone(), fed.reserve_script_pubkey().unwrap()])
         .unwrap();
     assert!(proof.matches(40_000));
+    hundred_validators(&rpc, &wallet, &mining);
     rpc.call("stop", json!([])).unwrap();
     assert!(node.0.wait().unwrap().success());
+}
+
+/// The reserve of a 100-validator set: two deposits spent together with 67 Schnorr signatures,
+/// accepted and mined by a real Bitcoin node.
+fn hundred_validators(rpc: &BitcoinRpc, wallet: &BitcoinRpc, mining: &str) {
+    let secp = secp256k1::Secp256k1::new();
+    let keys: Vec<_> = (1..=100u8).map(|i| secp256k1::SecretKey::from_slice(&[i; 32]).unwrap()).collect();
+    let public: Vec<_> = keys.iter().map(|k| PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, k))).collect();
+    let fed = btcf_bitcoin::Federation::new(67, public).unwrap();
+    let reserve = fed.reserve_script_pubkey().unwrap();
+    let address = btcf_bitcoin::reserve_address(Network::Regtest, 67, &fed.keys).unwrap();
+    let mut utxos = vec![];
+    for _ in 0..2 {
+        let txid: Txid = val_string(wallet.call("sendtoaddress", json!([address.to_string(), 0.01])).unwrap()).parse().unwrap();
+        let tx = rpc.transaction(txid).unwrap();
+        let vout = tx.output.iter().position(|o| o.script_pubkey == reserve).unwrap();
+        utxos.push(ReserveUtxo { outpoint: OutPoint { txid, vout: vout as u32 }, txout: tx.output[vout].clone(), recipient: [0; 32] });
+    }
+    rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+    let destination = val_string(wallet.call("getnewaddress", json!([])).unwrap())
+        .parse::<Address<_>>()
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+    let w = Withdrawal { payout_sats: 1_500_000, fee_sats: 5_000, max_fee_sats: 5_000, destination };
+    let unsigned = build_withdrawal_psbt(&fed, &utxos, &w).unwrap();
+    assert_eq!(unsigned.inputs.len(), 2);
+    let mut parts = vec![];
+    for k in keys.iter().rev().take(67) {
+        let mut p = unsigned.clone();
+        sign_partial(&mut p, &fed, &utxos, &w, k).unwrap();
+        parts.push(p);
+    }
+    let short = combine(&parts[..66], &fed, &utxos, &w).unwrap();
+    assert!(finalize(&short, &fed, &utxos, &w).is_err(), "66 of 100 is not enough");
+    let tx = finalize(&combine(&parts, &fed, &utxos, &w).unwrap(), &fed, &utxos, &w).unwrap();
+    let outputs = tx.output.clone();
+    assert_eq!(tx.weight().to_wu(), spend_weight(&fed, 2, &outputs).unwrap(), "the weight estimate is exact");
+    let accepted = rpc.call("testmempoolaccept", json!([[bitcoin::consensus::encode::serialize_hex(&tx)]])).unwrap();
+    assert_eq!(accepted[0]["allowed"], true, "{accepted}");
+    let sent = rpc.broadcast(&tx).unwrap();
+    rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+    assert_eq!(rpc.transaction(sent).unwrap(), tx);
+    let proof = rpc.proof_of_reserves(&[reserve]).unwrap();
+    assert!(proof.matches(2_000_000 - 1_500_000), "the change is back at the reserve");
+    eprintln!("100 validators: {} WU, {} signatures per input", tx.weight().to_wu(), 67);
 }

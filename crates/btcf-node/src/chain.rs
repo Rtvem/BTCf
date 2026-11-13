@@ -692,6 +692,24 @@ impl Chain {
         Ok(sig)
     }
 
+    /// Mempool transactions by first signature, for rebuilding a compact proposal; `None` where
+    /// this node does not have it.
+    pub fn mempool_lookup(&self, ids: &[Signature]) -> Vec<Option<Transaction>> {
+        let mut want: HashMap<&Signature, Vec<usize>> = HashMap::with_capacity(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            want.entry(id).or_default().push(i);
+        }
+        let mut found = vec![None; ids.len()];
+        for tx in &self.mempool {
+            if let Some(slots) = tx.signatures.first().and_then(|s| want.get(s)) {
+                for &i in slots {
+                    found[i] = Some(tx.clone());
+                }
+            }
+        }
+        found
+    }
+
     fn record_dropped(&mut self, sig: Signature, why: TxError) {
         if self.dropped.insert(sig, why).is_none() {
             self.dropped_order.push_back(sig);

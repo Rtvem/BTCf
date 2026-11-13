@@ -469,7 +469,11 @@ impl Runtime {
             }
         }
         let custody = Custody::of(btc_keys.values().copied());
-        if custody.keys.len() != btc_keys.len() {
+        let xs: BTreeSet<&[u8]> = custody.keys.iter().map(|k| &k[1..]).collect();
+        if custody.keys.len() != btc_keys.len()
+            || xs.len() != custody.keys.len()
+            || custody.keys.iter().any(|k| secp256k1::PublicKey::from_slice(k).is_err())
+        {
             return Err(TxError::InvalidInstructionData);
         }
         Ok(Self {
@@ -1049,6 +1053,18 @@ impl Runtime {
                     ix.expect_len(1)?;
                     let who = ix.signer(0)?;
                     let key: [u8; 33] = key.as_slice().try_into().map_err(|_| TxError::InvalidInstructionData)?;
+                    // The reserve leaf uses x coordinates: a key off the curve, or sharing its x
+                    // with another validator's key, would make the next multisig unbuildable.
+                    let taken = self
+                        .btc_keys
+                        .iter()
+                        .filter(|(v, _)| **v != who)
+                        .map(|(_, k)| *k)
+                        .chain(self.bank.candidates().iter().filter(|(v, _)| **v != who).filter_map(|(_, c)| c.signing_key))
+                        .any(|k| k[1..] == key[1..]);
+                    if secp256k1::PublicKey::from_slice(&key).is_err() || taken {
+                        return Err(TxError::Bank("invalid or already used Bitcoin key".into()));
+                    }
                     self.bank.declare_signing_key(now, who, key)?;
                     logs.push(format!("validator candidate {who} gave a multisig key"));
                 }

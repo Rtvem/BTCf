@@ -53,7 +53,7 @@ réussit ou échoue seul.
 | `btcf_getRedeems` | `[ { id, owner, payoutSats, scriptPubkey (hex) } ]` rachats en attente de paiement Bitcoin |
 | `btcf_getTickets(owner?)` | `[ { id, owner, assets, unlockTs } ]` tickets de sortie du staking |
 | `btcf_getFees` | `{ feePerSignature, mintFeeBps, redeemFeeBps, minDepositSats, minRedeemSats, minStake, unbondingSeconds, btcConfirmations }` |
-| `btcf_getDepositAddress(pubkey)` | `{ address, script (hex) }` adresse Bitcoin P2WSH propre au bénéficiaire (SPEC §8) |
+| `btcf_getDepositAddress(pubkey)` | `{ address, tapscript (hex), network, confirmations, minDepositSats }` adresse Bitcoin Taproot (P2TR) propre au bénéficiaire et la feuille qui la dépense (SPEC §8) |
 | `btcf_getReserve` | `{ address, network, threshold, signers, custody, rotation, retired, validators, totalSats, committedSats, freeSats }` : `address` est l'adresse où émettre (celle du multisig cible pendant un déplacement) ; `custody`, `rotation` (ou `null`) et `retired` (ou `null`) décrivent chacun un multisig `{ threshold, keys, hash, address }` ; `validators` liste `{ pubkey, bitcoinKey }` des validateurs actifs |
 | `btcf_getNetwork` | `{ slot, timestamp, validators, quorum, producer, finalityMs, firstBlock, snapshotBase }` : `firstBlock` est le plus ancien bloc que le nœud peut servir (1 sauf nœud élagué ou démarré d’un instantané), `snapshotBase` la hauteur du dernier instantané d’état |
 

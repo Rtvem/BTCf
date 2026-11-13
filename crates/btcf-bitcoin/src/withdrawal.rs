@@ -1,13 +1,21 @@
-use crate::{err, Federation, Result};
+//! Payments out of the reserve: a PSBT every bridge rebuilds independently, signs with Schnorr
+//! (BIP 340) for the federation's tapscript leaf, and finalizes once `m` signatures are in.
+use crate::{err, nums_key, Federation, Result};
 use bitcoin::{
-    absolute, ecdsa,
+    absolute,
+    hashes::Hash,
+    key::{Keypair, Secp256k1, XOnlyPublicKey},
     psbt::Psbt,
-    secp256k1::{Message, Secp256k1, SecretKey},
-    sighash::{EcdsaSighashType, SighashCache},
-    transaction, Amount, OutPoint, PublicKey, ScriptBuf, Sequence, Transaction, TxIn, TxOut,
-    Witness,
+    secp256k1::{Message, SecretKey},
+    sighash::{Prevouts, SighashCache, TapSighashType},
+    taproot::{self, LeafVersion},
+    transaction, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
 };
 use std::collections::BTreeSet;
+
+/// Bitcoin Core's largest standard transaction (`MAX_STANDARD_TX_WEIGHT`).
+pub const MAX_STANDARD_WEIGHT: u64 = 400_000;
+
 #[derive(Clone, Debug)]
 pub struct ReserveUtxo {
     pub outpoint: OutPoint,
@@ -21,6 +29,33 @@ pub struct Withdrawal {
     pub max_fee_sats: u64,
     pub destination: ScriptBuf,
 }
+
+fn varint_len(n: usize) -> u64 {
+    match n {
+        0..=0xfc => 1,
+        0xfd..=0xffff => 3,
+        _ => 5,
+    }
+}
+
+/// Weight of a transaction spending `inputs` federation outputs through the leaf (with exactly
+/// `m` signatures) to `outputs`. Exact for 64-byte Schnorr signatures (`SIGHASH_DEFAULT`).
+pub fn spend_weight(fed: &Federation, inputs: usize, outputs: &[TxOut]) -> Result<u64> {
+    let n = fed.keys.len();
+    let m = fed.threshold as usize;
+    let script = fed.leaf([0; 32])?.len();
+    let witness = varint_len(n + 2)
+        + (m as u64) * 65
+        + (n - m) as u64
+        + varint_len(script)
+        + script as u64
+        + 1
+        + 33;
+    let base_outputs: u64 = outputs.iter().map(|o| 8 + varint_len(o.script_pubkey.len()) + o.script_pubkey.len() as u64).sum();
+    let base = 4 + varint_len(inputs) + 41 * inputs as u64 + varint_len(outputs.len()) + base_outputs + 4;
+    Ok(base * 4 + 2 + witness * inputs as u64)
+}
+
 fn selected<'a>(
     fed: &Federation,
     utxos: &'a [ReserveUtxo],
@@ -32,7 +67,7 @@ fn selected<'a>(
     for u in &ordered {
         if !ids.insert(u.outpoint)
             || u.txout.value == Amount::ZERO
-            || u.txout.script_pubkey != fed.script(u.recipient)?.to_p2wsh()
+            || u.txout.script_pubkey != fed.script_pubkey(u.recipient)?
         {
             return Err(err("invalid or duplicate trusted UTXO"));
         }
@@ -82,7 +117,7 @@ pub fn build_withdrawal_psbt(
             .ok_or_else(|| err("input overflow"))
     })?;
     let change = total - w.payout_sats;
-    let change_script = fed.reserve_script()?.to_p2wsh();
+    let change_script = fed.reserve_script_pubkey()?;
     let mut outputs = vec![TxOut {
         value: Amount::from_sat(paid),
         script_pubkey: w.destination.clone(),
@@ -95,6 +130,17 @@ pub fn build_withdrawal_psbt(
             value: Amount::from_sat(change),
             script_pubkey: change_script,
         });
+    }
+    let weight = spend_weight(fed, chosen.len(), &outputs)?;
+    if weight > MAX_STANDARD_WEIGHT {
+        return Err(err(&format!(
+            "{} inputs weigh {weight} WU, over the standard {MAX_STANDARD_WEIGHT}",
+            chosen.len()
+        )));
+    }
+    // Bitcoin Core relays nothing below 1 sat/vB by default.
+    if w.fee_sats < weight.div_ceil(4) {
+        return Err(err(&format!("fee {} sats below 1 sat/vB for {} vB", w.fee_sats, weight.div_ceil(4))));
     }
     let tx = Transaction {
         version: transaction::Version::TWO,
@@ -112,14 +158,18 @@ pub fn build_withdrawal_psbt(
     };
     let mut p = Psbt::from_unsigned_tx(tx)?;
     for (i, u) in chosen.iter().enumerate() {
-        p.inputs[i].witness_utxo = Some(u.txout.clone());
-        p.inputs[i].witness_script = Some(fed.script(u.recipient)?);
-        p.inputs[i].sighash_type = Some(EcdsaSighashType::All.into());
+        let info = fed.spend_info(u.recipient)?;
+        let input = &mut p.inputs[i];
+        input.witness_utxo = Some(u.txout.clone());
+        input.tap_internal_key = Some(nums_key());
+        input.tap_merkle_root = info.merkle_root();
+        input.tap_scripts.insert(fed.control_block(u.recipient)?, (fed.leaf(u.recipient)?, LeafVersion::TapScript));
+        input.sighash_type = Some(TapSighashType::Default.into());
     }
     Ok(p)
 }
 /// Rebuild independently from the authorized redemption and trusted UTXO snapshot.
-/// Reject all metadata except valid federation SIGHASH_ALL partial signatures.
+/// Reject all metadata except valid federation `SIGHASH_DEFAULT` Schnorr signatures for the leaf.
 pub fn verify_withdrawal_psbt(
     p: &Psbt,
     fed: &Federation,
@@ -130,39 +180,40 @@ pub fn verify_withdrawal_psbt(
     if p.inputs.len() != expected.inputs.len() || p.outputs.len() != expected.outputs.len() {
         return Err(err("PSBT cardinality mismatch"));
     }
+    let keys = fed.x_only_keys();
+    let secp = Secp256k1::verification_only();
     let mut stripped = p.clone();
     for (i, input) in stripped.inputs.iter_mut().enumerate() {
-        let message = sighash(&expected, i)?;
-        let secp = Secp256k1::verification_only();
-        for (key, sig) in &input.partial_sigs {
-            if !fed.keys.contains(key) || sig.sighash_type != EcdsaSighashType::All {
-                return Err(err("unapproved signature key/sighash"));
+        let (message, leaf) = sighash(&expected, i)?;
+        for ((key, leaf_hash), sig) in &input.tap_script_sigs {
+            if !keys.contains(key) || *leaf_hash != leaf || sig.sighash_type != TapSighashType::Default {
+                return Err(err("unapproved signature key/leaf/sighash"));
             }
-            secp.verify_ecdsa(&message, &sig.signature, &key.inner)?;
+            secp.verify_schnorr(&sig.signature, &message, key)?;
         }
-        input.partial_sigs.clear();
+        input.tap_script_sigs.clear();
     }
     if stripped != expected {
         return Err(err("PSBT differs from authorized withdrawal"));
     }
     Ok(())
 }
-fn sighash(p: &Psbt, i: usize) -> Result<Message> {
-    let input = &p.inputs[i];
-    let hash = SighashCache::new(&p.unsigned_tx).p2wsh_signature_hash(
+/// The BIP 341 message of input `i` and the leaf it spends through.
+fn sighash(p: &Psbt, i: usize) -> Result<(Message, taproot::TapLeafHash)> {
+    let prevouts = p
+        .inputs
+        .iter()
+        .map(|x| x.witness_utxo.clone().ok_or_else(|| err("missing utxo")))
+        .collect::<Result<Vec<_>>>()?;
+    let (script, version) = p.inputs[i].tap_scripts.values().next().ok_or_else(|| err("missing leaf"))?;
+    let leaf = taproot::TapLeafHash::from_script(script, *version);
+    let hash = SighashCache::new(&p.unsigned_tx).taproot_script_spend_signature_hash(
         i,
-        input
-            .witness_script
-            .as_ref()
-            .ok_or_else(|| err("missing script"))?,
-        input
-            .witness_utxo
-            .as_ref()
-            .ok_or_else(|| err("missing utxo"))?
-            .value,
-        EcdsaSighashType::All,
+        &Prevouts::All(&prevouts),
+        leaf,
+        TapSighashType::Default,
     )?;
-    Ok(Message::from_digest(hash.to_byte_array()))
+    Ok((Message::from_digest(hash.to_byte_array()), leaf))
 }
 pub fn sign_partial(
     p: &mut Psbt,
@@ -173,15 +224,18 @@ pub fn sign_partial(
 ) -> Result<()> {
     verify_withdrawal_psbt(p, fed, utxos, w)?;
     let secp = Secp256k1::new();
-    let public = PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, key));
-    if !fed.keys.contains(&public) {
+    let keypair = Keypair::from_secret_key(&secp, key);
+    let (public, _) = XOnlyPublicKey::from_keypair(&keypair);
+    if !fed.x_only_keys().contains(&public) {
         return Err(err("signer not federation member"));
     }
     for i in 0..p.inputs.len() {
-        let sig = secp.sign_ecdsa(&sighash(p, i)?, key);
-        p.inputs[i]
-            .partial_sigs
-            .insert(public, ecdsa::Signature::sighash_all(sig));
+        let (message, leaf) = sighash(p, i)?;
+        let signature = secp.sign_schnorr_no_aux_rand(&message, &keypair);
+        p.inputs[i].tap_script_sigs.insert(
+            (public, leaf),
+            taproot::Signature { signature, sighash_type: TapSighashType::Default },
+        );
     }
     Ok(())
 }
@@ -199,6 +253,9 @@ pub fn combine(
     verify_withdrawal_psbt(&combined, fed, utxos, w)?;
     Ok(combined)
 }
+/// Witness of each input: one stack item per key, last key first (the leaf checks the first key
+/// against the top of the stack): its signature for the first `m` signers in key order, empty
+/// for every other key; then the leaf and its control block.
 pub fn finalize(
     p: &Psbt,
     fed: &Federation,
@@ -206,31 +263,32 @@ pub fn finalize(
     w: &Withdrawal,
 ) -> Result<Transaction> {
     verify_withdrawal_psbt(p, fed, utxos, w)?;
+    let keys = fed.x_only_keys();
     let mut tx = p.unsigned_tx.clone();
     for (i, input) in p.inputs.iter().enumerate() {
-        let sigs: Vec<_> = fed
-            .keys
+        let (control, (script, version)) = input.tap_scripts.iter().next().ok_or_else(|| err("missing leaf"))?;
+        let leaf = taproot::TapLeafHash::from_script(script, *version);
+        let mut left = fed.threshold as usize;
+        let items: Vec<Vec<u8>> = keys
             .iter()
-            .filter_map(|k| input.partial_sigs.get(k))
-            .take(fed.threshold as usize)
+            .map(|k| match input.tap_script_sigs.get(&(*k, leaf)) {
+                Some(sig) if left > 0 => {
+                    left -= 1;
+                    sig.to_vec()
+                }
+                _ => Vec::new(),
+            })
             .collect();
-        if sigs.len() != fed.threshold as usize {
+        if left != 0 {
             return Err(err("insufficient signatures"));
         }
         let mut witness = Witness::new();
-        witness.push([]);
-        for sig in sigs {
-            witness.push(sig.to_vec());
+        for item in items.iter().rev() {
+            witness.push(item);
         }
-        witness.push(
-            input
-                .witness_script
-                .as_ref()
-                .ok_or_else(|| err("missing script"))?
-                .as_bytes(),
-        );
+        witness.push(script.as_bytes());
+        witness.push(control.serialize());
         tx.input[i].witness = witness;
     }
     Ok(tx)
 }
-use bitcoin::hashes::Hash;

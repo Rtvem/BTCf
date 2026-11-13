@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use btcf_runtime::{Genesis, Hash, Pubkey, Transaction, TxError};
+use btcf_runtime::{Genesis, Hash, Pubkey, Signature, Transaction, TxError};
 
-use crate::chain::{wall_secs, Chain, ChainError, Clock, Storage, CHECKPOINT};
+use crate::chain::{wall_secs, Chain, ChainError, Clock, Storage, CHECKPOINT, MAX_BLOCK_TXS};
 use crate::consensus::{Consensus, Output, Timeout, Timeouts};
 use crate::net::{encode, ConnId, NetEvent, Network, PeerSender};
-use crate::types::{Identity, Message};
+use crate::types::{Block, CompactProposal, Identity, Message};
 
 /// Size of a snapshot part on the wire (frames are capped at 16 MB).
 const SNAPSHOT_PART: usize = 4 << 20;
@@ -97,6 +97,19 @@ enum Timer {
     NextHeight,
 }
 
+/// A compact proposal being rebuilt: the transactions found so far, by position.
+struct PendingCompact {
+    conn: ConnId,
+    hash: Hash,
+    proposal: CompactProposal,
+    txs: Vec<Option<Transaction>>,
+    /// The missing transactions were asked from `conn`.
+    asked: bool,
+}
+
+/// Compact proposals being rebuilt, and full blocks kept to answer [`Message::GetBlockTxs`].
+const RECENT_PROPOSALS: usize = 16;
+
 pub struct Node {
     pub chain: Chain,
     pub consensus: Consensus,
@@ -124,6 +137,14 @@ pub struct Node {
     outbox: Vec<Transaction>,
     /// `BTCF_TRACE` set: one line per finalized block on stderr.
     trace: bool,
+    pending_compact: Vec<PendingCompact>,
+    /// Compact proposals already rebuilt (their rebroadcasts are ignored).
+    rebuilt: VecDeque<Hash>,
+    /// A compact proposal names transactions not in the mempool: the relayed transactions queued
+    /// behind consensus messages are admitted first, then the rest is asked from the sender.
+    want_txs: bool,
+    /// Full blocks this node proposed or rebuilt, for peers missing some of their transactions.
+    recent_blocks: VecDeque<(Hash, Arc<Block>)>,
 }
 
 impl Node {
@@ -157,6 +178,10 @@ impl Node {
             snapshot_parts: Vec::new(),
             outbox: Vec::new(),
             trace: std::env::var_os("BTCF_TRACE").is_some(),
+            pending_compact: Vec::new(),
+            rebuilt: VecDeque::new(),
+            want_txs: false,
+            recent_blocks: VecDeque::new(),
         })
     }
 
@@ -211,7 +236,18 @@ impl Node {
                     match fresh {
                         Some(Event::Stop) => break,
                         Some(ev @ (Event::Rpc { .. } | Event::PeerTxs(_))) => backlog.push_back(ev),
-                        Some(ev) => node.on_event(ev),
+                        Some(ev) => {
+                            node.on_event(ev);
+                            if node.want_txs {
+                                let (txs, rest): (VecDeque<Event>, VecDeque<Event>) =
+                                    backlog.drain(..).partition(|e| matches!(e, Event::PeerTxs(_)));
+                                backlog = rest;
+                                for e in txs {
+                                    node.on_event(e);
+                                }
+                                node.complete_compact(true);
+                            }
+                        }
                         // Nothing else waiting: the oldest queued transactions.
                         None => {
                             if let Some(ev) = backlog.pop_front() {
@@ -264,6 +300,9 @@ impl Node {
                 }
                 if new {
                     self.on_new_tx();
+                }
+                if !self.pending_compact.is_empty() {
+                    self.complete_compact(false);
                 }
             }
             Event::Inspect(f) => f(self),
@@ -401,6 +440,25 @@ impl Node {
                 }
             }
             Message::SnapshotPart { height, index, total, bytes } => self.on_snapshot_part(conn, height, index, total, bytes),
+            Message::CompactProposal(c) => self.on_compact(conn, *c),
+            Message::GetBlockTxs { block, indices } => {
+                if let Some((_, b)) = self.recent_blocks.iter().find(|(h, _)| *h == block) {
+                    let txs = indices.iter().filter_map(|&i| b.txs.get(i as usize).map(|tx| (i, tx.clone()))).collect();
+                    let b = Message::BlockTxs { block, txs };
+                    self.send_to(conn, &b);
+                }
+            }
+            Message::BlockTxs { block, txs } => {
+                if let Some(p) = self.pending_compact.iter_mut().find(|p| p.hash == block) {
+                    for (i, tx) in txs {
+                        let i = i as usize;
+                        if i < p.txs.len() && p.txs[i].is_none() && tx.signatures.first() == Some(&p.proposal.ids[i]) {
+                            p.txs[i] = Some(tx);
+                        }
+                    }
+                    self.complete_compact(false);
+                }
+            }
             Message::Committed(block, cert) => {
                 let h = block.header.height;
                 self.note_peer_height(conn, h);
@@ -416,21 +474,105 @@ impl Node {
                     Err(e) => eprintln!("sync: block {h} from peer {conn} refused: {e}"),
                 }
             }
-            m @ (Message::Proposal(_) | Message::Vote(_)) => {
-                let h = match &m {
-                    Message::Proposal(p) => p.height,
-                    Message::Vote(v) => v.height,
-                    _ => unreachable!(),
-                };
-                // A message at height h means its sender has finalized h - 1.
-                self.note_peer_height(conn, h.saturating_sub(1));
-                let outs = self.consensus.on_message(m, &mut self.chain);
-                self.handle_outputs(outs);
-                // A peer already runs the next height: join it even with nothing to propose.
-                if h == self.chain.height() + 1 {
-                    self.advance(true);
+            m @ (Message::Proposal(_) | Message::Vote(_)) => self.on_consensus(conn, m),
+        }
+    }
+
+    /// A compact proposal: rebuilt from the mempool if possible, otherwise kept until the missing
+    /// transactions arrive (relayed, or asked from the sender).
+    fn on_compact(&mut self, conn: ConnId, c: CompactProposal) {
+        if c.height <= self.chain.height() || c.ids.len() > MAX_BLOCK_TXS {
+            return;
+        }
+        let hash = c.block_hash();
+        if self.rebuilt.contains(&hash) || self.pending_compact.iter().any(|p| p.hash == hash) {
+            return;
+        }
+        // Only a validator's signed proposal is worth a mempool scan.
+        if !self.chain.validators().contains(&c.proposer) || !c.verify(&self.chain.pq_keys()) {
+            return;
+        }
+        let txs = self.chain.mempool_lookup(&c.ids);
+        if self.pending_compact.len() >= RECENT_PROPOSALS {
+            self.pending_compact.remove(0);
+        }
+        self.pending_compact.push(PendingCompact { conn, hash, proposal: c, txs, asked: false });
+        self.complete_compact(false);
+    }
+
+    /// Hands every complete compact proposal to consensus. Incomplete ones look in the mempool
+    /// again; with `ask`, their missing transactions are asked from the sender (once).
+    fn complete_compact(&mut self, ask: bool) {
+        self.want_txs = false;
+        let height = self.chain.height();
+        self.pending_compact.retain(|p| p.proposal.height > height);
+        let mut ready = Vec::new();
+        let mut asks = Vec::new();
+        let mut i = 0;
+        while i < self.pending_compact.len() {
+            let p = &mut self.pending_compact[i];
+            let missing: Vec<usize> = (0..p.txs.len()).filter(|&j| p.txs[j].is_none()).collect();
+            if !missing.is_empty() {
+                let ids: Vec<Signature> = missing.iter().map(|&j| p.proposal.ids[j]).collect();
+                for (&j, tx) in missing.iter().zip(self.chain.mempool_lookup(&ids)) {
+                    p.txs[j] = tx;
                 }
             }
+            let left: Vec<u32> = (0..p.txs.len()).filter(|&j| p.txs[j].is_none()).map(|j| j as u32).collect();
+            if left.is_empty() {
+                ready.push(self.pending_compact.remove(i));
+                continue;
+            }
+            if ask && !p.asked {
+                p.asked = true;
+                asks.push((p.conn, Message::GetBlockTxs { block: p.hash, indices: left }));
+            } else if !ask {
+                self.want_txs = true;
+            }
+            i += 1;
+        }
+        for (conn, m) in asks {
+            self.send_to(conn, &m);
+        }
+        for p in ready {
+            let txs: Vec<Transaction> = p.txs.into_iter().flatten().collect();
+            match p.proposal.rebuild(txs) {
+                Some(full) => {
+                    self.remember_block(p.hash, full.block.clone());
+                    self.rebuilt.push_back(p.hash);
+                    if self.rebuilt.len() > RECENT_PROPOSALS {
+                        self.rebuilt.pop_front();
+                    }
+                    self.on_consensus(p.conn, Message::Proposal(Box::new(full)));
+                }
+                None => eprintln!("compact proposal {} from peer {}: transactions do not match its header", p.hash, p.conn),
+            }
+        }
+    }
+
+    fn remember_block(&mut self, hash: Hash, block: Arc<Block>) {
+        if !self.recent_blocks.iter().any(|(h, _)| *h == hash) {
+            self.recent_blocks.push_back((hash, block));
+            if self.recent_blocks.len() > RECENT_PROPOSALS {
+                self.recent_blocks.pop_front();
+            }
+        }
+    }
+
+    /// A proposal or a vote.
+    fn on_consensus(&mut self, conn: ConnId, m: Message) {
+        let h = match &m {
+            Message::Proposal(p) => p.height,
+            Message::Vote(v) => v.height,
+            _ => return,
+        };
+        // A message at height h means its sender has finalized h - 1.
+        self.note_peer_height(conn, h.saturating_sub(1));
+        let outs = self.consensus.on_message(m, &mut self.chain);
+        self.handle_outputs(outs);
+        // A peer already runs the next height: join it even with nothing to propose.
+        if h == self.chain.height() + 1 {
+            self.advance(true);
         }
     }
 
@@ -499,6 +641,26 @@ impl Node {
     fn handle_outputs(&mut self, outs: Vec<Output>) {
         for o in outs {
             match o {
+                Output::Broadcast(Message::Proposal(p)) => {
+                    // The peers have the transactions from the relay (sent first, on the same
+                    // connections): the proposal goes without them.
+                    self.flush_outbox();
+                    let hash = p.block.hash();
+                    self.remember_block(hash, p.block.clone());
+                    let compact = Message::CompactProposal(Box::new(p.compact()));
+                    if self.trace {
+                        eprintln!(
+                            "[{}] proposal {} round {}: {} txs, {} bytes sent instead of {}",
+                            &self.key.pubkey().to_string()[..4],
+                            p.height,
+                            p.round,
+                            p.block.txs.len(),
+                            encode(&compact).len(),
+                            encode(&Message::Proposal(p.clone())).len()
+                        );
+                    }
+                    self.broadcast(&compact);
+                }
                 Output::Broadcast(m) => self.broadcast(&m),
                 Output::Schedule { timeout, height, round, after_ms } => {
                     self.schedule(Duration::from_millis(after_ms), Timer::Consensus(timeout, height, round))

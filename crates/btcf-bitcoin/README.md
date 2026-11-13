@@ -17,13 +17,16 @@ it does not claim to verify independently trusted GPG signers.
 
 ## Public API
 
-- `Federation::new`, `deposit_script`, `deposit_address`, `reserve_address`:
-  distinct compressed keys, canonical byte ordering, 1 <= m <= n <= 16.
+- `Federation::new`, `leaf`, `script_pubkey`, `reserve_script_pubkey`, `deposit_script`,
+  `deposit_address`, `reserve_address`: distinct compressed keys (distinct x coordinates),
+  canonical byte ordering, 1 <= m <= n <= `MAX_KEYS` (100). Outputs are P2TR with the
+  BIP 341 NUMS internal key (no key path) and one tapscript leaf
+  `<recipient32> OP_DROP <x1> OP_CHECKSIG <x2> OP_CHECKSIGADD … <m> OP_NUMEQUAL`.
 - `rpc::ChainSource` abstracts height, block hash, block and transaction reads.
   `BitcoinRpc::new` checks the chain and only permits loopback HTTP. `transaction`
   uses getrawtransaction (enable txindex or provide a suitable ChainSource).
 - `watcher::{WatchConfig,DepositWatcher,Deposit,Event}`: `open`, `poll`, `deposits`,
-  `journal`. Register exact P2WSH scriptPubKeys and recipient IDs before scanning.
+  `journal`. Register exact P2TR scriptPubKeys and recipient IDs before scanning.
   The observer tracks mined outputs, not mempool transactions; it fully replays
   the best chain on every poll, validates hash linkage and rechecks the final tip.
   Confirmed means >= N confirmations, including the inclusion block. Orphaned
@@ -35,8 +38,11 @@ it does not claim to verify independently trusted GPG signers.
   confirmed unspent UTXOs and an authenticated authorized redemption are required
   by **every** signer. The crate cannot authenticate a native-chain redemption by itself.
   Selection is ascending OutPoint order; payout output first, optional reserve
-  change second, SIGHASH_ALL only. The exact fee is chosen by the caller, bounded
-  by max_fee. Dust change fails instead of silently altering the ledger debit.
+  change second, Schnorr `SIGHASH_DEFAULT` script-path signatures only (exactly m
+  in the witness, empty items for the other keys). The exact fee is chosen by the
+  caller, bounded by max_fee, and must cover 1 sat/vB of the exact weight
+  (`spend_weight`); a spend over 400 000 WU is refused. Dust change fails instead
+  of silently altering the ledger debit.
   No input reservation across simultaneous withdrawals is provided: caller must
   serialize/select available UTXOs. Coinbase maturity is also caller policy.
 - `BitcoinRpc::proof_of_reserves`: anchored scantxoutset result, sorted UTXOs and

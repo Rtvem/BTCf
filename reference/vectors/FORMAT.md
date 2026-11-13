@@ -81,7 +81,7 @@ Le modèle ne tient pas de soldes par utilisateur : `request_redeem` et `stake` 
 | `DuplicateAttester`, `QuorumNotReached`, `UnknownRedeem`, `UnknownTicket`, `DuplicateValidator` | appelant | |
 | `UnknownValidator` | appelant | attestant non actif, ou `claim_validator` d'un inconnu |
 | `NothingToClaim` | appelant ou moteur | `claim_validator` d'un solde nul |
-| `TooManyValidators` | moteur | `set_validators` avec plus de 16 validateurs |
+| `TooManyValidators` | moteur | `set_validators` avec plus de 100 validateurs |
 | `InsufficientReserve` | moteur | `write_down_reserve(x > R)` : **nom non donné par la SPEC** (à faire correspondre) |
 | `Overflow`, `EpochAdvanceRequired`, `EpochNotEnded`, `ZeroAmount`, `BelowMinimum`, `ReserveEmpty`, `ZeroMint`, `InsufficientLiquid`, `SlippageExceeded`, `BelowSupplyFloor`, `ReserveCapExceeded`, `SupplyCapExceeded`, `ZeroShares`, `InsufficientShares`, `StillLocked` | moteur | noms du moteur Rust |
 
@@ -110,7 +110,7 @@ Couche appelant : `validator_points`, `validator_balances`, `redeems`, `tickets`
 | `empty_pool` | pool vidé à répétition : reliquat brûlé, époques sans staker |
 | `no_validators` | fédération vide dès la genèse, ou dissoute en cours de séquence |
 | `late_epochs` | sauts de plusieurs époques, opérations tentées avant le rattrapage, délais de sortie 0 / 90 j |
-| `fees_max` | frais à 1 %, fédérations de 1 à 16, gouvernance fréquente |
+| `fees_max` | frais à 1 %, fédérations de 1 à 100, gouvernance fréquente |
 | `chaos` | tout mélangé, beaucoup d'opérations invalides et d'horloges qui reculent |
 
 ## Ordre des contrôles du modèle (quand plusieurs causes d'erreur coexistent)

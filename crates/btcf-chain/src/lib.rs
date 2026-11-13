@@ -473,7 +473,7 @@ impl<V: ValidatorId> Bank<V> {
         Ok(())
     }
 
-    /// Seats candidates who may vote and have given their multisig key. Up to 16.
+    /// Seats candidates who may vote and have given their multisig key, up to `MAX_VALIDATORS`.
     /// Returns each seated validator with that key: from now on it co-signs the reserve.
     pub fn seat_ready(&mut self, now: i64) -> Result<Vec<(V, [u8; 33])>> {
         let ready: Vec<(V, [u8; 33])> = self

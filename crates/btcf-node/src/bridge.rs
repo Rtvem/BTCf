@@ -62,11 +62,12 @@ impl BridgeConfig {
         self.validators.iter().map(|v| Pubkey::from_str(v).map_err(|_| format!("validator {v}"))).collect()
     }
 
-    /// Witness script and P2WSH output script of `recipient`'s deposit address.
+    /// Tapscript leaf and P2TR output script of `recipient`'s deposit address.
     pub fn deposit_scripts(&self, recipient: &Pubkey) -> Result<(ScriptBuf, ScriptBuf), String> {
-        let ws = self.federation()?.script(recipient.to_bytes()).map_err(|e| e.to_string())?;
-        let spk = ws.to_p2wsh();
-        Ok((ws, spk))
+        let fed = self.federation()?;
+        let leaf = fed.leaf(recipient.to_bytes()).map_err(|e| e.to_string())?;
+        let spk = fed.script_pubkey(recipient.to_bytes()).map_err(|e| e.to_string())?;
+        Ok((leaf, spk))
     }
 
     pub fn deposit_address(&self, recipient: &Pubkey) -> Result<String, String> {
@@ -82,13 +83,15 @@ impl BridgeConfig {
     }
 }
 
+const _: () = assert!(btcf_bitcoin::MAX_KEYS == btcf_core::MAX_VALIDATORS, "one reserve key per validator");
+
 /// The Bitcoin multisig of a [`btcf_runtime::Custody`] recorded on chain.
 pub fn federation(c: &btcf_runtime::Custody) -> Result<Federation, String> {
     let keys = c.keys.iter().map(|k| PublicKey::from_slice(k).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
     Federation::new(c.threshold, keys).map_err(|e| e.to_string())
 }
 
-/// Reserve address (P2WSH) of a federation on `network`.
+/// Reserve address (P2TR) of a federation on `network`.
 pub fn reserve_address(network: Network, fed: &Federation) -> Result<String, String> {
     btcf_bitcoin::reserve_address(network, fed.threshold, &fed.keys).map(|a| a.to_string()).map_err(|e| e.to_string())
 }
@@ -113,7 +116,7 @@ impl NodeBridge {
 
     /// Deposit address of `recipient` under federation `fed`, remembered so that the bridges watch it.
     pub fn register(&mut self, recipient: Pubkey, fed: &Federation) -> Result<(String, String), String> {
-        let ws = fed.script(recipient.to_bytes()).map_err(|e| e.to_string())?;
+        let ws = fed.leaf(recipient.to_bytes()).map_err(|e| e.to_string())?;
         let address = btcf_bitcoin::deposit_address(self.config.network()?, recipient.to_bytes(), fed.threshold, &fed.keys)
             .map_err(|e| e.to_string())?
             .to_string();

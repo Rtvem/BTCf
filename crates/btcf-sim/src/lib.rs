@@ -20,7 +20,7 @@ pub struct Scenario {
     pub initial_btc: f64,
     /// Share of the supply the holders try to keep staked.
     pub staked_share: f64,
-    /// Number of protocol validators (0..=16) and how many of them attest nothing.
+    /// Number of protocol validators (0..=MAX_VALIDATORS) and how many of them attest nothing.
     pub validators: usize,
     pub validators_offline: usize,
     /// Share of their rewards the validators redeem into BTC as soon as they receive them.
@@ -110,7 +110,7 @@ impl Scenario {
         ("steps-per-epoch", "engine steps per epoch"),
         ("initial-btc", "BTC deposited at genesis"),
         ("staked-share", "share of the supply kept staked (0..1)"),
-        ("validators", "number of protocol validators (0..16)"),
+        ("validators", "number of protocol validators (0..=100)"),
         ("validators-offline", "validators attesting nothing"),
         ("validator-redeem-share", "share of validator rewards redeemed into BTC (0..1)"),
         ("daily-deposit-btc", "new BTC deposited each day"),
@@ -142,7 +142,7 @@ impl Scenario {
         share("run-share", self.run_share)?;
         share("loss-share", self.loss_share)?;
         if self.validators > MAX_VALIDATORS || self.validators_offline > self.validators {
-            return Err("validators must be 0..=16 and validators-offline <= validators".into());
+            return Err(format!("validators must be 0..={MAX_VALIDATORS} and validators-offline <= validators"));
         }
         if self.steps_per_epoch == 0 || EPOCH_SECONDS % self.steps_per_epoch as i64 != 0 {
             return Err(format!("steps-per-epoch must divide {EPOCH_SECONDS}"));
@@ -640,7 +640,7 @@ mod tests {
         assert!(r.summary().contains("Liquid BTCf"));
 
         assert!(simulate(&Scenario { staked_share: 1.5, ..Scenario::default() }).is_err());
-        assert!(simulate(&Scenario { validators: 17, ..Scenario::default() }).is_err());
+        assert!(simulate(&Scenario { validators: MAX_VALIDATORS + 1, ..Scenario::default() }).is_err());
         assert!(simulate(&Scenario { steps_per_epoch: 7, ..Scenario::default() }).is_err());
         assert!(simulate(&Scenario { redeem_fee_bps: 101, ..Scenario::default() }).is_err());
         let mut sc = Scenario::default();

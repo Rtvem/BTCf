@@ -2,7 +2,7 @@
 //! and the economic attacks the design is meant to resist.
 
 use btcf_core::{
-    Error, Ledger, Params, EPOCH_RATE_NUM, EPOCH_SECONDS, MAX_RESERVE_SATS, MAX_SUPPLY, MIN_SUPPLY,
+    Error, Ledger, Params, EPOCH_RATE_NUM, EPOCH_SECONDS, MAX_RESERVE_SATS, MAX_SUPPLY, MAX_VALIDATORS, MIN_SUPPLY,
     RATE_DEN, UNIT, VIRTUAL_SHARES, YEAR_SECONDS,
 };
 
@@ -192,8 +192,8 @@ fn epochs_advance_one_at_a_time_and_block_everything_else() {
 #[test]
 fn absurd_validator_points_cannot_block_the_epoch() {
     let mut l = setup(1_000 * UNIT, 500 * UNIT);
-    let r = l.advance_epoch(end(&l), &[u64::MAX; 16]).unwrap();
-    assert_eq!(r.payouts, [r.validator_emission / 16; 16]);
+    let r = l.advance_epoch(end(&l), &[u64::MAX; MAX_VALIDATORS]).unwrap();
+    assert_eq!(r.payouts, [r.validator_emission / MAX_VALIDATORS as u64; MAX_VALIDATORS]);
 }
 
 #[test]

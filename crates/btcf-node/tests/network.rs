@@ -310,6 +310,27 @@ fn mempool_leftovers_get_a_block_or_a_reason() {
     assert_eq!(net.client(0).call("btcf_getNetwork", json!([])).unwrap()["mempool"], 0);
 }
 
+#[test]
+fn a_validator_missing_transactions_of_a_compact_proposal_gets_them_from_the_proposer() {
+    let net = Net::start(4, None);
+    let alice = Keypair::new_from_array([1; 32]);
+    let bob = Keypair::new_from_array([2; 32]);
+    net.deposit(&alice.pubkey(), UNIT, 1);
+    // Straight into node 2's mempool, without the relay: the other validators first see it in
+    // node 2's compact proposal, and have to ask for it.
+    let hash = net.client(2).latest_blockhash().unwrap();
+    let tx = Transaction::new_signed_with_payer(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 5_000)], Some(&alice.pubkey()), &[&alice], hash);
+    let sig = net.handles[2].as_ref().unwrap().inspect(move |n| n.chain.submit(tx, false)).unwrap().unwrap();
+    let (outcome, took) = net.client(0).wait(&sig, Duration::from_secs(30)).unwrap();
+    assert_eq!(outcome, Ok(()));
+    eprintln!("included after {took:?}");
+    let slot = net.client(0).slot().unwrap();
+    for i in 0..4 {
+        net.wait_slot(i, slot);
+        assert_eq!(net.account(i, &bob.pubkey()).0, 5_000, "node {i}");
+    }
+}
+
 fn env_or(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }

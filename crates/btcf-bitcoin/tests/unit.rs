@@ -62,15 +62,15 @@ fn config() -> WatchConfig {
     WatchConfig {
         confirmations: 3,
         minimum_sats: 10_000,
-        scripts: BTreeMap::from([(f.script([7; 32]).unwrap().to_p2wsh(), [7; 32])]),
+        scripts: BTreeMap::from([(f.script_pubkey([7; 32]).unwrap(), [7; 32])]),
         start_height: 0,
     }
 }
 #[test]
 fn fixed_script_vector() {
     let (f, _) = common::keys();
-    let script = f.script([7; 32]).unwrap();
-    assert_eq!(script.to_hex_string(),"200707070707070707070707070707070707070707070707070707070707070707755221024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d07662102531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33721031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f53ae");
+    let script = f.leaf([7; 32]).unwrap();
+    assert_eq!(script.to_hex_string(),concat!("20", "0707070707070707070707070707070707070707070707070707070707070707", "75", "20", "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766", "ac", "20", "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337", "ba", "20", "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f", "ba", "52", "9c"));
     let mut reversed = f.keys.clone();
     reversed.reverse();
     assert_eq!(script, deposit_script([7; 32], 2, &reversed).unwrap());
@@ -157,7 +157,7 @@ fn psbt_authorization_and_signatures() {
         },
         txout: TxOut {
             value: Amount::from_sat(50_000),
-            script_pubkey: f.script([9; 32]).unwrap().to_p2wsh(),
+            script_pubkey: f.script_pubkey([9; 32]).unwrap(),
         },
         recipient: [9; 32],
     }];
@@ -165,7 +165,7 @@ fn psbt_authorization_and_signatures() {
         payout_sats: 30_000,
         fee_sats: 1_000,
         max_fee_sats: 1_000,
-        destination: f.reserve_script().unwrap().to_p2wsh(),
+        destination: f.reserve_script_pubkey().unwrap(),
     };
     let original = build_withdrawal_psbt(&f, &u, &w).unwrap();
     let mut a = original.clone();
@@ -177,12 +177,12 @@ fn psbt_authorization_and_signatures() {
     let tx = finalize(&combined, &f, &u, &w).unwrap();
     assert_eq!(tx.output[0].value.to_sat(), 29_000);
     assert_eq!(tx.output[1].value.to_sat(), 20_000);
-    assert_eq!(tx.input[0].witness.len(), 4);
+    assert_eq!(tx.input[0].witness.len(), 5, "3 key slots, the leaf, the control block");
     for kind in 0..6 {
         let mut bad = a.clone();
         match kind {
             0 => bad.unsigned_tx.output[0].value = Amount::from_sat(1),
-            1 => bad.inputs[0].sighash_type = Some(sighash::EcdsaSighashType::None.into()),
+            1 => bad.inputs[0].sighash_type = Some(sighash::TapSighashType::None.into()),
             2 => bad.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(90_000),
             3 => bad.inputs.clear(),
             4 => bad.inputs[0].final_script_witness = Some(Witness::new()),
@@ -311,7 +311,7 @@ fn unknown_scripts_and_small_deposits_are_ignored() {
 #[test]
 fn a_mint_transaction_pays_the_reserve_and_names_an_existing_account() {
     let (fed, _) = common::keys();
-    let reserve = fed.reserve_script().unwrap().to_p2wsh();
+    let reserve = fed.reserve_script_pubkey().unwrap();
     let account = [9u8; 32];
     let note = bitcoin::script::Builder::new()
         .push_opcode(bitcoin::opcodes::all::OP_RETURN)
@@ -330,7 +330,7 @@ fn a_mint_transaction_pays_the_reserve_and_names_an_existing_account() {
     assert_eq!(mint, MintMessage { vout: 0, sats: 50_000_000, recipient: account });
 
     let mut paid_elsewhere = tx.clone();
-    paid_elsewhere.output[0].script_pubkey = fed.script(account).unwrap().to_p2wsh();
+    paid_elsewhere.output[0].script_pubkey = fed.script_pubkey(account).unwrap();
     assert!(parse_mint_message(&paid_elsewhere, &reserve).is_none());
 
     let mut unnamed = tx.clone();
@@ -343,7 +343,7 @@ fn frozen_address_vectors() {
     let (fed, _) = common::keys();
     let vectors: serde_json::Value = serde_json::from_str(include_str!("vectors.json")).unwrap();
     assert_eq!(
-        fed.script([7; 32]).unwrap().to_hex_string(),
+        fed.leaf([7; 32]).unwrap().to_hex_string(),
         vectors["script"].as_str().unwrap()
     );
     assert_eq!(
@@ -371,7 +371,7 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
             },
             txout: TxOut {
                 value: Amount::from_sat(50_000),
-                script_pubkey: f.script([n; 32]).unwrap().to_p2wsh(),
+                script_pubkey: f.script_pubkey([n; 32]).unwrap(),
             },
             recipient: [n; 32],
         })
@@ -380,7 +380,7 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
         payout_sats: 80_000,
         fee_sats: 1_000,
         max_fee_sats: 1_000,
-        destination: f.reserve_script().unwrap().to_p2wsh(),
+        destination: f.reserve_script_pubkey().unwrap(),
     };
     let expected = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
     utxos.reverse();
@@ -390,5 +390,5 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
     sign_partial(&mut p, &f, &utxos, &w, &keys[0]).unwrap();
     sign_partial(&mut p, &f, &utxos, &w, &keys[1]).unwrap();
     let tx = finalize(&p, &f, &utxos, &w).unwrap();
-    assert!(tx.input.iter().all(|i| i.witness.len() == 4));
+    assert!(tx.input.iter().all(|i| i.witness.len() == 5));
 }

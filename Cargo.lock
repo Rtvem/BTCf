@@ -284,6 +284,7 @@ dependencies = [
  "btcf-core",
  "fips204",
  "proptest",
+ "secp256k1",
  "serde",
  "sha2 0.10.9",
  "solana-hash",

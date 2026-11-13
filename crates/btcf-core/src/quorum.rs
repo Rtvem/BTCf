@@ -12,7 +12,9 @@ pub fn threshold(n: usize) -> Result<usize> {
 
 /// Set of attesting validators, as a bitmap over validator indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Attestations(pub u16);
+pub struct Attestations(pub u128);
+
+const _: () = assert!(MAX_VALIDATORS <= 128, "the attestation bitmap holds 128 validators");
 
 impl Attestations {
     /// Records validator `index`. Returns `false` if it had already attested.
@@ -20,14 +22,14 @@ impl Attestations {
         if index >= MAX_VALIDATORS {
             return Err(Error::TooManyValidators);
         }
-        let bit = 1u16 << index;
+        let bit = 1u128 << index;
         let fresh = self.0 & bit == 0;
         self.0 |= bit;
         Ok(fresh)
     }
 
     pub fn contains(&self, index: usize) -> bool {
-        index < MAX_VALIDATORS && self.0 & (1u16 << index) != 0
+        index < MAX_VALIDATORS && self.0 & (1u128 << index) != 0
     }
 
     pub fn count(&self) -> usize {
@@ -50,7 +52,8 @@ mod tests {
             assert_eq!(threshold(i + 1), Ok(*want), "n = {}", i + 1);
         }
         assert!(threshold(0).is_err());
-        assert!(threshold(17).is_err());
+        assert_eq!(threshold(100), Ok(67));
+        assert!(threshold(MAX_VALIDATORS + 1).is_err());
     }
 
     #[test]
@@ -71,7 +74,10 @@ mod tests {
         assert_eq!(a.insert(3), Ok(false));
         assert_eq!(a.count(), 1);
         assert!(a.contains(3) && !a.contains(4));
-        assert!(a.insert(16).is_err());
+        assert_eq!(a.insert(MAX_VALIDATORS - 1), Ok(true));
+        assert!(a.contains(MAX_VALIDATORS - 1) && a.count() == 2);
+        assert!(a.insert(MAX_VALIDATORS).is_err());
+        a = Attestations(1 << 3);
         assert_eq!(a.reached(1), Ok(true));
         assert_eq!(a.reached(3), Ok(false));
     }

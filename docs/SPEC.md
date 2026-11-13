@@ -45,7 +45,7 @@ sont vérifiées (`checked_*`) : un dépassement est une erreur, jamais une tron
 | `BPS_DEN` | `10_000` | |
 | `VIRTUAL_SHARES` = `VIRTUAL_ASSETS` | `1_000_000` | décalage virtuel du pool (anti-manipulation) |
 | `UNBONDING_SECONDS` | `604_800` (7 j, paramètre) | délai de sortie du staking |
-| `MAX_VALIDATORS` | `16` | |
+| `MAX_VALIDATORS` | `100` | une clé de caisse par validateur ; au-delà, votes post-quantiques et feuille Bitcoin trop lourds |
 | `MIN_SUPPLY` | `100_000` fsat (0,001 BTCf) | plancher de supply après un rachat (§4.2) |
 | `MAX_RESERVE_SATS` | `2_100_000_000_000_000` (21 M BTC) | plafond de `R_tot` : il n'existe pas davantage de bitcoins |
 | `MAX_SUPPLY` | `2^62` fsat (≈ 4,6 · 10¹⁰ BTCf) | plafond de `S_eff` ; garantit que `S + émission` tient toujours dans un `u64` |
@@ -280,12 +280,25 @@ Il n'y a **pas de slashing** en v0 : aucune garantie économique n'est annoncée
 
 ## 8. Dépôts Bitcoin
 
-Adresse de dépôt par bénéficiaire, dérivable et vérifiable par tous (P2WSH) :
+La caisse est une sortie Taproot (P2TR, BIP 341) à une seule feuille tapscript (BIP 342). La clé interne est le point
+« rien dans la manche » `H` de BIP 341 (`50929b74…803ac0`), dont personne ne connaît le logarithme discret : le
+chemin par clé est inutilisable, seule la feuille dépense. Adresse dérivable et vérifiable par tous :
 
 ```
-<recipient: 32 octets, compte BTCf> OP_DROP
-<m> <pk_1> … <pk_n> <n> OP_CHECKMULTISIG          (clés triées lexicographiquement)
+<recipient: 32 octets> OP_DROP
+<x_1> OP_CHECKSIG <x_2> OP_CHECKSIGADD … <x_n> OP_CHECKSIGADD <m> OP_NUMEQUAL
 ```
+
+`x_i` : coordonnée x de la clé compressée du validateur `i`, clés triées par leur encodage compressé ; `m` = quorum
+`floor(2n/3)+1` ; `n ≤ MAX_VALIDATORS` (100). `recipient` vaut 32 zéros pour la caisse elle-même (une adresse par
+bénéficiaire reste dérivable avec son compte BTCf). Une dépense porte exactement `m` signatures Schnorr
+`SIGHASH_DEFAULT` (BIP 340) et une pile vide pour chaque autre clé. `OP_CHECKMULTISIG` (P2WSH, au plus 20 clés)
+ne suffisait pas au-delà de 20 validateurs.
+
+Limites Bitcoin : une transaction standard pèse au plus 400 000 unités ; avec 100 validateurs (67 signatures), une
+entrée pèse environ 7 900 unités, soit une cinquantaine d'entrées par transaction. Le frais fixe d'un paiement doit
+couvrir au moins 1 sat par vbyte ; les ponts refusent de construire une transaction qui ne respecte pas ces deux
+règles.
 
 L'adresse du compte BTCf existe avant le dépôt. Une transaction Bitcoin d'émission contient, dans le même message :
 
@@ -297,7 +310,7 @@ présentes, pour un montant ≥ `min_deposit_sats`, avec ≥ `btc_confirmations`
 vue par le validateur. La chaîne enregistre un reçu indexé par `(txid, vout)` : une seconde exécution du même
 dépôt échoue structurellement.
 
-## 9. Invariants (vérifiés par tests de propriétés, fuzzing et assertions en ligne)
+## 9. Invariants (vérifiés par tests de propriétés, séquences aléatoires comparées au modèle Python de `reference/` et assertions en ligne ; pas encore de fuzzing guidé par la couverture)
 
 - **I1** `R_com ≤ R_tot`.
 - **I2** `S = liquid + A + U + B + V`, et `liquid = Σ soldes utilisateurs`.

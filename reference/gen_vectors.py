@@ -5,7 +5,7 @@ Usage :
     python gen_vectors.py --check         # régénère en mémoire et compare aux fichiers présents (déterminisme)
     python gen_vectors.py --sequences 26 --out D:\\ailleurs   # jeu complet (≈ 40 Mo), à garder hors du dépôt
 
-Le jeu versionné est volontairement petit (≤ 600 Ko par profil). Les séquences d'indice supérieur sont les mêmes
+Le jeu versionné est volontairement petit (≤ 900 Ko par profil). Les séquences d'indice supérieur sont les mêmes
 générateurs avec d'autres graines : `test_ref.py` en rejoue 26 par profil en mémoire.
 
 Le format est décrit dans FORMAT_MD ci-dessous (écrit tel quel dans vectors/FORMAT.md).
@@ -28,7 +28,7 @@ SPEC_VERSION = "0.4"
 BASE_SEED = 0xB7CF_2026
 SEQUENCES_ON_DISK = 4
 OPS_PER_SEQUENCE = 170
-MAX_FILE_BYTES = 600_000
+MAX_FILE_BYTES = 900_000  # u64_edges carries a 100-validator federation in every state dump
 
 L = ref.EPOCH_SECONDS
 M64 = 2**64 - 1
@@ -116,7 +116,7 @@ Le modèle ne tient pas de soldes par utilisateur : `request_redeem` et `stake` 
 | `DuplicateAttester`, `QuorumNotReached`, `UnknownRedeem`, `UnknownTicket`, `DuplicateValidator` | appelant | |
 | `UnknownValidator` | appelant | attestant non actif, ou `claim_validator` d'un inconnu |
 | `NothingToClaim` | appelant ou moteur | `claim_validator` d'un solde nul |
-| `TooManyValidators` | moteur | `set_validators` avec plus de 16 validateurs |
+| `TooManyValidators` | moteur | `set_validators` avec plus de 100 validateurs |
 | `InsufficientReserve` | moteur | `write_down_reserve(x > R)` : **nom non donné par la SPEC** (à faire correspondre) |
 | `Overflow`, `EpochAdvanceRequired`, `EpochNotEnded`, `ZeroAmount`, `BelowMinimum`, `ReserveEmpty`, `ZeroMint`, `InsufficientLiquid`, `SlippageExceeded`, `BelowSupplyFloor`, `ReserveCapExceeded`, `SupplyCapExceeded`, `ZeroShares`, `InsufficientShares`, `StillLocked` | moteur | noms du moteur Rust |
 
@@ -145,7 +145,7 @@ Couche appelant : `validator_points`, `validator_balances`, `redeems`, `tickets`
 | `empty_pool` | pool vidé à répétition : reliquat brûlé, époques sans staker |
 | `no_validators` | fédération vide dès la genèse, ou dissoute en cours de séquence |
 | `late_epochs` | sauts de plusieurs époques, opérations tentées avant le rattrapage, délais de sortie 0 / 90 j |
-| `fees_max` | frais à 1 %, fédérations de 1 à 16, gouvernance fréquente |
+| `fees_max` | frais à 1 %, fédérations de 1 à 100, gouvernance fréquente |
 | `chaos` | tout mélangé, beaucoup d'opérations invalides et d'horloges qui reculent |
 
 ## Ordre des contrôles du modèle (quand plusieurs causes d'erreur coexistent)
@@ -280,7 +280,7 @@ PROFILES = [
     dict(
         name="u64_edges",
         configs=[{}, dict(mint_fee_bps=100, redeem_fee_bps=100), dict(MIN1, redeem_fee_bps=0)],
-        validators=[1, 4, 16],
+        validators=[1, 4, 16, 100],
         amounts="huge",
         weights=_w(deposit=22, write_up_reserve=3, write_down_reserve=2),
         dt=L // 10, jump=1, late=5, bad_attest=2, bad_id=3, regress=1, full_exit=10,
@@ -346,7 +346,7 @@ PROFILES = [
 ]
 
 GENESIS_CHOICES = [0, 1_700_000_000, 1_788_000_000, -1_000_000_000, 2**40]
-VALIDATOR_UNIVERSE = list(range(20))
+VALIDATOR_UNIVERSE = list(range(128))
 
 
 # --- Construction des opérations -------------------------------------------------------------------------------------
@@ -415,7 +415,7 @@ def pick_attesters(rng: Rng, led: Ledger, bad: int) -> list[int]:
     n = len(active)
     q = quorum(n)
     if n < q:  # n = 0
-        return [99] if rng.pct(bad) else []
+        return [999] if rng.pct(bad) else []
     att = rng.sample(active, rng.range(q, n))
     if rng.pct(bad):
         kind = rng.below(3)
@@ -424,7 +424,7 @@ def pick_attesters(rng: Rng, led: Ledger, bad: int) -> list[int]:
         elif kind == 1:
             att = att + [att[0]]  # doublon
         else:
-            att = att + [99]  # inconnu
+            att = att + [999]  # inconnu
     return att
 
 
@@ -470,7 +470,7 @@ def build_op(rng: Rng, led: Ledger, now: int, p: dict, forced: str | None = None
         known = sorted(led.validator_balances)
         owed = [v for v in known if led.validator_balances[v] > 0]
         if rng.pct(p["bad_id"]) or not known:
-            op["validator"] = 99
+            op["validator"] = 999
         else:
             op["validator"] = rng.choice(owed if owed and not rng.pct(20) else known)
     elif kind == "write_down_reserve":
@@ -506,7 +506,7 @@ def build_op(rng: Rng, led: Ledger, now: int, p: dict, forced: str | None = None
         if forced:
             vals = []
         elif r < 5:
-            vals = rng.sample(VALIDATOR_UNIVERSE, 17)  # TooManyValidators
+            vals = rng.sample(VALIDATOR_UNIVERSE, ref.MAX_VALIDATORS + 1)  # TooManyValidators
         elif r < 10:
             vals = [3, 5, 3]  # DuplicateValidator
         else:

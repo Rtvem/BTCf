@@ -331,7 +331,7 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
             let fed = crate::bridge::federation(rt.custody()).map_err(|e| RpcError(-32001, e))?;
             let b = node.bridge.as_mut().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
             let (address, script) = b.register(key, &fed).map_err(|e| RpcError(-32001, e))?;
-            Ok(json!({"address": address, "witnessScript": script, "network": b.config.network,
+            Ok(json!({"address": address, "tapscript": script, "network": b.config.network,
                       "confirmations": b.config.confirmations, "minDepositSats": b.config.min_deposit_sats}))
         }
         "btcf_getDepositRecipients" => {
