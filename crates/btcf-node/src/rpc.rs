@@ -366,7 +366,7 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                 "signers": rt.custody().keys.len(),
                 "custody": custody,
                 "rotation": rotation,
-                "retired": rt.retired_custody().map(describe),
+                "retired": rt.retired_custodies().iter().map(describe).collect::<Vec<_>>(),
                 "validators": rt.btc_keys().iter().filter(|(v, _)| active.contains_key(v))
                     .map(|(v, k)| json!({"pubkey": v.to_string(), "bitcoinKey": hex(k)})).collect::<Vec<_>>(),
                 "totalSats": l.reserve_total, "committedSats": l.reserve_committed,

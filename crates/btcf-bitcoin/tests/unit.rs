@@ -167,6 +167,7 @@ fn psbt_authorization_and_signatures() {
         max_fee_sats: 1_000,
         fee_rate: 0,
         destination: f.reserve_script_pubkey().unwrap(),
+        memo: vec![],
     };
     let original = build_withdrawal_psbt(&f, &u, &w).unwrap();
     let mut a = original.clone();
@@ -383,6 +384,7 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
         max_fee_sats: 1_000,
         fee_rate: 0,
         destination: f.reserve_script_pubkey().unwrap(),
+        memo: vec![],
     };
     let expected = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
     utxos.reverse();
@@ -393,6 +395,48 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
     sign_partial(&mut p, &f, &utxos, &w, &keys[1]).unwrap();
     let tx = finalize(&p, &f, &utxos, &w).unwrap();
     assert!(tx.input.iter().all(|i| i.witness.len() == 5));
+}
+
+#[test]
+fn a_redemption_payment_carries_its_memo_and_keeps_its_first_input() {
+    let (f, _) = common::keys();
+    let utxo = |n: u8, sats: u64| ReserveUtxo {
+        outpoint: OutPoint { txid: Txid::from_byte_array([n; 32]), vout: 0 },
+        txout: TxOut { value: Amount::from_sat(sats), script_pubkey: f.script_pubkey([n; 32]).unwrap() },
+        recipient: [n; 32],
+    };
+    let utxos = vec![utxo(1, 20_000), utxo(2, 90_000), utxo(3, 50_000)];
+    let memo = [&b"btcf-redeem"[..], &7u64.to_be_bytes()].concat();
+    let w = Withdrawal {
+        payout_sats: 40_000,
+        fee_sats: 1_000,
+        max_fee_sats: 40_000,
+        fee_rate: 0,
+        destination: f.reserve_script_pubkey().unwrap(),
+        memo: memo.clone(),
+    };
+    let p = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
+    let inputs = |p: &psbt::Psbt| p.unsigned_tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>();
+    assert_eq!(inputs(&p), vec![utxos[1].outpoint], "largest first: one input");
+    let out = &p.unsigned_tx.output;
+    assert_eq!(out.len(), 3, "payout, memo, change");
+    assert!(out[1].script_pubkey.is_op_return() && out[1].value == Amount::ZERO);
+    assert!(out[1].script_pubkey.as_bytes().ends_with(&memo));
+    assert_eq!(out[2].value.to_sat(), 50_000);
+    // Rebuilt around an earlier version's input: a co-signer accepts it.
+    let from = build_withdrawal_psbt_from(&f, &utxos, &w, utxos[0].outpoint).unwrap();
+    assert_eq!(inputs(&from), vec![utxos[0].outpoint, utxos[1].outpoint]);
+    verify_withdrawal_psbt(&from, &f, &utxos, &w).unwrap();
+    let unknown = OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 };
+    assert!(build_withdrawal_psbt_from(&f, &utxos, &w, unknown).is_err());
+    // Change above dust but below the fee of spending it is never made: one more input instead.
+    let costly = Withdrawal { payout_sats: 89_000, max_fee_sats: 89_000, fee_rate: 10, ..w.clone() };
+    assert!(input_fee(&f, 10).unwrap() > 1_000);
+    let p = build_withdrawal_psbt(&f, &utxos, &costly).unwrap();
+    assert_eq!(inputs(&p), vec![utxos[1].outpoint, utxos[2].outpoint]);
+    assert_eq!(p.unsigned_tx.output[2].value.to_sat(), 51_000);
+    let short = Withdrawal { payout_sats: 159_000, ..costly };
+    assert!(build_withdrawal_psbt(&f, &utxos, &short).is_err(), "1 000 sats of change not worth spending, nothing left to add");
 }
 
 #[test]
@@ -421,6 +465,7 @@ fn the_fee_follows_the_weight_and_the_input_count_is_bounded() {
         max_fee_sats: 150_000,
         fee_rate: 2,
         destination: f.reserve_script_pubkey().unwrap(),
+        memo: vec![],
     };
     let p = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
     let weight = spend_weight(&f, 2, &p.unsigned_tx.output).unwrap();

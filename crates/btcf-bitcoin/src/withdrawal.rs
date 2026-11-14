@@ -33,6 +33,17 @@ pub struct Withdrawal {
     /// Sats per virtual byte of the transaction.
     pub fee_rate: u64,
     pub destination: ScriptBuf,
+    /// Data of an OP_RETURN output right after the payout (which redemption it pays), or empty
+    /// for none. It ties a payment to one redemption: a reserve move or a merge, which have a
+    /// single output, can never pass for one.
+    pub memo: Vec<u8>,
+}
+
+/// The sats one input of `fed` adds to the fee at `fee_rate`: an output worth no more than that
+/// costs more to spend than it brings.
+pub fn input_fee(fed: &Federation, fee_rate: u64) -> Result<u64> {
+    let one = spend_weight(fed, 1, &[])? - spend_weight(fed, 0, &[])?;
+    Ok(fee_rate.saturating_mul(one.div_ceil(4)))
 }
 
 /// The miners' fee of a transaction of `weight`: `fee_rate` sats per vbyte, at least `min_sats`.
@@ -77,13 +88,19 @@ pub fn spend_weight(fed: &Federation, inputs: usize, outputs: &[TxOut]) -> Resul
     Ok(base * 4 + 2 + witness * inputs as u64)
 }
 
+/// The inputs of a payment of `payout`: largest first (fewest inputs, smallest fee), ties by
+/// outpoint, so that every bridge picks the same; `first`, if given, goes before the others.
+/// Stops at no change or at change of at least `min_change`: change the reserve could never
+/// spend would stay on its books for nothing.
 fn selected<'a>(
     fed: &Federation,
     utxos: &'a [ReserveUtxo],
     payout: u64,
+    min_change: u64,
+    first: Option<OutPoint>,
 ) -> Result<Vec<&'a ReserveUtxo>> {
     let mut ordered: Vec<_> = utxos.iter().collect();
-    ordered.sort_by_key(|u| u.outpoint);
+    ordered.sort_by_key(|u| (std::cmp::Reverse(u.txout.value), u.outpoint));
     let mut ids = BTreeSet::new();
     for u in &ordered {
         if !ids.insert(u.outpoint)
@@ -93,6 +110,11 @@ fn selected<'a>(
             return Err(err("invalid or duplicate trusted UTXO"));
         }
     }
+    if let Some(first) = first {
+        let i = ordered.iter().position(|u| u.outpoint == first).ok_or_else(|| err("first input not a trusted UTXO"))?;
+        let u = ordered.remove(i);
+        ordered.insert(0, u);
+    }
     let mut total = 0u64;
     let mut chosen = vec![];
     for u in ordered {
@@ -100,17 +122,39 @@ fn selected<'a>(
             .checked_add(u.txout.value.to_sat())
             .ok_or_else(|| err("input overflow"))?;
         chosen.push(u);
-        if total >= payout {
+        if total == payout || total.checked_sub(payout).is_some_and(|change| change >= min_change) {
             return Ok(chosen);
         }
     }
-    Err(err("insufficient reserve"))
+    match total > payout {
+        true => Err(err("dust change: cannot silently increase payout debit")),
+        false => Err(err("insufficient reserve")),
+    }
 }
 /// Trusted inputs must come from independently confirmed, unspent chain data.
 pub fn build_withdrawal_psbt(
     fed: &Federation,
     utxos: &[ReserveUtxo],
     w: &Withdrawal,
+) -> Result<Psbt> {
+    build(fed, utxos, w, None)
+}
+/// The same payment with `first` (one of `utxos`) as its first input: a payment rebuilt after
+/// the reserve's outputs changed keeps spending what its earlier versions spent, so that at
+/// most one version can ever confirm. Co-signers accept any first input (`verify_withdrawal_psbt`).
+pub fn build_withdrawal_psbt_from(
+    fed: &Federation,
+    utxos: &[ReserveUtxo],
+    w: &Withdrawal,
+    first: OutPoint,
+) -> Result<Psbt> {
+    build(fed, utxos, w, Some(first))
+}
+fn build(
+    fed: &Federation,
+    utxos: &[ReserveUtxo],
+    w: &Withdrawal,
+    first: Option<OutPoint>,
 ) -> Result<Psbt> {
     fed.validate()?;
     if w.payout_sats == 0 || w.fee_sats > w.max_fee_sats {
@@ -125,21 +169,26 @@ pub fn build_withdrawal_psbt(
     {
         return Err(err("unsupported destination"));
     }
-    let chosen = selected(fed, utxos, w.payout_sats)?;
+    let change_script = fed.reserve_script_pubkey()?;
+    let min_change = change_script.minimal_non_dust().to_sat().max(input_fee(fed, w.fee_rate)?.saturating_add(1));
+    let chosen = selected(fed, utxos, w.payout_sats, min_change, first)?;
     let total = chosen.iter().try_fold(0u64, |a, u| {
         a.checked_add(u.txout.value.to_sat())
             .ok_or_else(|| err("input overflow"))
     })?;
     let change = total - w.payout_sats;
-    let change_script = fed.reserve_script_pubkey()?;
     let mut outputs = vec![TxOut {
         value: Amount::ZERO,
         script_pubkey: w.destination.clone(),
     }];
-    if change > 0 {
-        if change < change_script.minimal_non_dust().to_sat() {
-            return Err(err("dust change: cannot silently increase payout debit"));
+    if !w.memo.is_empty() {
+        let data = bitcoin::script::PushBytesBuf::try_from(w.memo.clone()).map_err(|_| err("memo too long"))?;
+        if data.len() > 80 {
+            return Err(err("memo over the 80 bytes Bitcoin Core relays"));
         }
+        outputs.push(TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(data) });
+    }
+    if change > 0 {
         outputs.push(TxOut {
             value: Amount::from_sat(change),
             script_pubkey: change_script,
@@ -191,7 +240,11 @@ pub fn build_withdrawal_psbt(
     }
     Ok(p)
 }
-/// Rebuild independently from the authorized redemption and trusted UTXO snapshot.
+fn first_input(p: &Psbt) -> Option<OutPoint> {
+    p.unsigned_tx.input.first().map(|i| i.previous_output)
+}
+/// Rebuild independently from the authorized redemption and trusted UTXO snapshot (with the
+/// PSBT's first input first: see [`build_withdrawal_psbt_from`]).
 /// Reject all metadata except valid federation `SIGHASH_DEFAULT` Schnorr signatures for the leaf.
 pub fn verify_withdrawal_psbt(
     p: &Psbt,
@@ -199,7 +252,7 @@ pub fn verify_withdrawal_psbt(
     utxos: &[ReserveUtxo],
     w: &Withdrawal,
 ) -> Result<()> {
-    let expected = build_withdrawal_psbt(fed, utxos, w)?;
+    let expected = build(fed, utxos, w, first_input(p))?;
     if p.inputs.len() != expected.inputs.len() || p.outputs.len() != expected.outputs.len() {
         return Err(err("PSBT cardinality mismatch"));
     }
@@ -268,7 +321,7 @@ pub fn combine(
     utxos: &[ReserveUtxo],
     w: &Withdrawal,
 ) -> Result<Psbt> {
-    let mut combined = build_withdrawal_psbt(fed, utxos, w)?;
+    let mut combined = build(fed, utxos, w, parts.first().and_then(first_input))?;
     for part in parts {
         verify_withdrawal_psbt(part, fed, utxos, w)?;
         combined.combine(part.clone())?;

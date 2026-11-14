@@ -51,6 +51,10 @@ impl BridgeConfig {
         if cfg.validators.len() != cfg.bitcoin_keys.len() || cfg.confirmations == 0 {
             return Err("bridge.json: one Bitcoin key per validator and confirmations >= 1".into());
         }
+        // Bitcoin Core relays nothing below 1 sat/vB: every reserve transaction would be stuck.
+        if cfg.fee_rate_sat_vb == 0 {
+            return Err("bridge.json: fee_rate_sat_vb >= 1".into());
+        }
         Ok(cfg)
     }
 
@@ -143,16 +147,17 @@ impl NodeBridge {
         Ok((address, ws.to_hex_string()))
     }
 
-    /// Miners' fee of a one-input payment with change from multisig `custody` (the configured
-    /// minimum when the multisig is not known).
+    /// Miners' fee of a one-input payment (payout, memo, change) from multisig `custody` (the
+    /// configured minimum when the multisig is not known).
     pub fn payment_fee(&self, custody: &btcf_runtime::Custody) -> u64 {
         let min = self.config.withdrawal_fee_sats;
         let Ok(fed) = federation(custody) else { return min };
-        let out = btcf_bitcoin::bitcoin::TxOut {
+        let out = |len| btcf_bitcoin::bitcoin::TxOut {
             value: btcf_bitcoin::bitcoin::Amount::ZERO,
-            script_pubkey: ScriptBuf::from_bytes(vec![0; 34]),
+            script_pubkey: ScriptBuf::from_bytes(vec![0; len]),
         };
-        btcf_bitcoin::withdrawal::spend_weight(&fed, 1, &[out.clone(), out])
+        // OP_RETURN, a 19-byte push and the memo (`btcf_bridge::redeem_memo`).
+        btcf_bitcoin::withdrawal::spend_weight(&fed, 1, &[out(34), out(21), out(34)])
             .map_or(min, |w| btcf_bitcoin::withdrawal::fee_for(w, min, self.config.fee_rate_sat_vb))
     }
 }

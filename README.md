@@ -144,9 +144,9 @@ scripts/localnet.sh start && node apps/web/e2e.mjs   # parcours complet dans un 
 Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isolé
 (`crates/btcf-bitcoin/install-bitcoin.sh`) ; sans `bitcoind`, ils affichent SKIP.
 
-Un réseau local créé avant la fusion automatique des UTXO de la caisse doit être recréé
-(`scripts/localnet.sh reset`) : format d'instantané 2 et nouvelles instructions `AttestConsolidation`,
-`AttestRefund`.
+Un réseau local créé avant le 14 novembre 2026 doit être recréé (`scripts/localnet.sh reset`) : format
+d'instantané 3 (cible du déplacement de la caisse fixée), et les paiements de rachat portent désormais leur
+identifiant dans une sortie `OP_RETURN` (un paiement de l'ancien format n'est plus attesté).
 
 ## État vérifié (v0.2)
 

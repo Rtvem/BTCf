@@ -298,7 +298,7 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     });
     assert_eq!(r["custody"]["address"], new_reserve.as_str());
     assert_eq!(r["custody"]["threshold"], 3);
-    assert_eq!(r["retired"]["keys"].as_array().unwrap().len(), 4);
+    assert_eq!(r["retired"][0]["keys"].as_array().unwrap().len(), 4);
     let ledger = node(3).call("btcf_getLedger", json!([])).unwrap();
     assert_eq!(ledger["reserveTotal"].as_u64().unwrap(), before - cfg.withdrawal_fee_sats, "only the miners' fee left the reserve");
     // One UTXO scan at a time per Bitcoin node: retry while a bridge's runs.
@@ -358,6 +358,36 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     });
     assert_eq!(status["bitcoin_sats"], status["ledger_sats"], "after the merge, Bitcoin reserve == books: {status}");
     eprintln!("after merging reserve outputs: {status}");
+
+    // 9. A mint sent to the multisig the reserve left (a wallet that kept the old address) is still
+    //    credited, then its holders move it on to the current multisig, and the chain writes that
+    //    move's fee off as a merge (one input, from a multisig the reserve left). Bitcoin sent
+    //    there without a mint is not on the books: the reserve never spends it.
+    let scan = |address: &str| wait_for("a UTXO scan", 30, || rpc.call("scantxoutset", json!(["start", [format!("addr({address})")]])).ok());
+    assert!(scan(&reserve)["unspents"].as_array().unwrap().is_empty(), "the move left nothing behind");
+    wallet.call("sendtoaddress", json!([reserve, 0.005])).unwrap();
+    let bob_had = node(0).balance(&bob.pubkey()).unwrap()["btcf"].as_u64().unwrap();
+    send_mint(&wallet, &reserve, &bob.pubkey().to_bytes(), "0.01");
+    rpc.call("generatetoaddress", json!([2, mining])).unwrap();
+    wait_for("a mint to the multisig the reserve left", 60, || (node(1).balance(&bob.pubkey()).ok()?["btcf"].as_u64()? > bob_had).then_some(()));
+    let before = node(0).call("btcf_getLedger", json!([])).unwrap()["reserveTotal"].as_u64().unwrap();
+    wait_for("the mint moved on and the move recorded", 180, || {
+        rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let total = node(2).call("btcf_getLedger", json!([])).ok()?["reserveTotal"].as_u64()?;
+        (total < before && scan(&reserve)["unspents"].as_array()?.len() == 1).then_some(())
+    });
+    let left = scan(&reserve);
+    assert_eq!(btc_to_sats(&left["total_amount"].to_string()).unwrap(), 500_000, "only what is not a mint stays: {left}");
+    let status = wait_for("a reserve check after the sweep", 120, || {
+        rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let ledger = node(3).call("btcf_getLedger", json!([])).ok()?["reserveTotal"].clone();
+        let v = RpcClient::new(&burls[coord]).unwrap().call("bridge_status", json!([])).ok()?;
+        let r = v["state"]["reserve"].clone();
+        (r["ledger_sats"] == ledger && r["bitcoin_sats"] == ledger).then_some(r)
+    });
+    eprintln!("multisig the reserve left swept, Bitcoin reserve == books: {status}");
 
     // Every node agrees.
     let tip = node(0).slot().unwrap();

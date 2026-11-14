@@ -146,8 +146,9 @@ Les frais de minage Bitcoin sont prélevés sur `payout` (l'utilisateur reçoit 
 plafonnés par `max_btc_fee_sats` fixé à la demande). La réserve diminue donc d'exactement `payout`.
 
 Remboursement (quorum uniquement, si le règlement Bitcoin est impossible, par exemple un montant inférieur aux frais de
-minage minimum majorés du seuil de poussière) : les ponts des validateurs attestent `AttestRefund { id }` chacun de
-leur côté ; au quorum, la créance est reconvertie au cours du moment, comme un dépôt sans frais :
+minage minimum majorés du seuil de poussière, ou un paiement que les sorties de la caisse rendent trop cher, §8) : les ponts des validateurs attestent `AttestRefund { id }` chacun de
+leur côté, sauf un pont qui a signé une version de son paiement susceptible d'être encore confirmée (connue de
+Bitcoin, ou dont l'ancre n'est pas dépensée) : un rachat n'est jamais à la fois payé et remboursé ; au quorum, la créance est reconvertie au cours du moment, comme un dépôt sans frais :
 `m = floor(payout · S_eff / R)` (ou `payout` si `S = 0`), **`R` étant la réserve libre avant libération de la
 créance**, puis `R_com −= payout ; S += m` (`m > 0` exigé ; `SupplyCapExceeded` si `S_eff > MAX_SUPPLY` après
 l'opération). Il n'existe pas d'annulation unilatérale par l'utilisateur (risque de double paiement).
@@ -258,15 +259,40 @@ Seuil : `q = floor(2n/3) + 1` attestations distinctes pour toute action.
 
 Multisig de la caisse : la chaîne enregistre la clé Bitcoin de chaque validateur (dans la genèse, ou par
 `DeclareSigner` puis admission au changement d'époque) et le multisig qui détient la réserve (`custody`). Le multisig
-cible est celui des clés des validateurs actifs, seuil `floor(2k/3) + 1` sur `k` clés. Quand il diffère de `custody`
-(admission, départ, `SetValidators`), le coordinateur (premier validateur actif, par compte, qui détient une clé de
-`custody`) construit une transaction Bitcoin qui dépense toutes les UTXO de `custody` vers l'adresse de réserve cible,
-moins les frais de minage (§8) ; chaque pont la reconstruit et ne cosigne qu'une transaction identique. Une fois
-confirmée, et seulement si elle emporte toute la réserve (hors poussière, §8), chaque validateur actif l'atteste (`AttestRotation { btc_txid, fee_sats, target }`, `target` = hash du
-multisig cible) ; au quorum, `custody` devient la cible, l'ancien multisig est gardé (`retired`) pour vérifier les
-paiements faits juste avant, et les frais sont constatés en dépréciation de réserve. Une réserve vide change de mains
-sans transaction (`btc_txid` nul). Pendant le déplacement, les émissions vont à la nouvelle adresse et les retraits
-attendent.
+cible est celui des clés des validateurs actifs au moment où le déplacement commence, seuil `floor(2k/3) + 1` sur `k`
+clés. Quand celui des validateurs actifs diffère de `custody` (admission, départ, `SetValidators`) et qu'aucun
+déplacement n'est en cours, la chaîne le fixe comme cible (`moving_to`) ; il le reste jusqu'à l'attestation du
+déplacement, même si les validateurs changent encore entre-temps (le déplacement suivant part ensuite vers les
+nouveaux) : une transaction déjà envoyée vers une cible que la chaîne ne nommerait plus laisserait la réserve dans
+aucun des deux. Seul `SetValidators` (gouvernance) redirige un déplacement en cours vers le multisig des validateurs
+qu'il nomme, par exemple quand la cible exige une clé perdue ; la cible abandonnée rejoint alors les multisigs
+quittés (ci-dessous), de sorte qu'une version du déplacement confirmée vers elle est déplacée à nouveau. Le
+coordinateur (premier validateur actif, par compte, qui détient une clé de `custody`) construit une transaction
+Bitcoin qui dépense toutes les UTXO de la caisse (§8) de `custody` vers l'adresse de réserve cible, moins les frais de
+minage, suivie d'un `OP_RETURN` de 43 octets, `"btcf-rotate"` puis le hash de la cible ; chaque pont la reconstruit et
+ne cosigne qu'une transaction identique. Une fois confirmée, chaque validateur actif l'atteste
+(`AttestRotation { btc_txid, fee_sats, target }`, `target` = hash du multisig cible) si elle dépense des sorties de
+`custody`, et rien d'autre, vers une seule sortie qui paie la cible suivie de ce mémo, avec le frais exact de son
+poids ; seul le déplacement porte ce mémo : ni un paiement de rachat (son propre mémo, §8), ni une fusion, ni le
+balayage d'un multisig quitté (une sortie, sans mémo) ne passent pour lui, même quand les mêmes multisigs alternent.
+Au quorum, `custody` devient la cible et l'ancien multisig rejoint en tête la liste des multisigs quittés (`retired`,
+les `RETIRED_KEPT` = 4 derniers) : les paiements qu'ils ont faits juste avant restent vérifiables, et les frais sont
+constatés en dépréciation de réserve. Ce qui arrive ensuite à l'adresse d'un multisig quitté et appartient à la caisse
+(une émission envoyée à l'ancienne adresse, que les ponts créditent encore ; la monnaie d'un paiement confirmé après
+le déplacement ; ce qu'une version antérieure du déplacement a laissé) est déplacé par ses détenteurs vers la
+destination de la réserve (la cible si un déplacement est en cours, sinon `custody`), y compris pendant un
+déplacement, et attesté comme une fusion (§8), au plus autant de sorties par transaction qu'une transaction standard
+en dépense. Un déplacement confirmé vers une cible que la gouvernance a abandonnée entre-temps s'atteste lui aussi
+comme une fusion (son frais a quitté la réserve). Quand rien ne vaut d'être déplacé (pas de sortie dépensable, ou un
+déplacement qui laisserait moins que le frais de dépenser sa sortie ou que le seuil de poussière), la caisse change de
+mains sans transaction (`btc_txid` nul, frais nul) ; ce qui reste à l'ancienne adresse est déplacé plus tard si cela
+devient rentable. Un pont n'atteste ce déplacement vide que s'il ne voit ni transaction portant le mémo du
+déplacement et dépensant `custody` (connue de Bitcoin ou dans les 144 derniers blocs), ni dépense de `custody` dans les
+`btc_confirmations + 1` derniers blocs : un déplacement miné mais pas encore assez confirmé vide `custody` avant de
+pouvoir être attesté, et son frais ne serait jamais constaté.
+Pendant le déplacement, les émissions vont à la nouvelle adresse et les retraits attendent, sauf si le frais du
+déplacement dépasse la réserve libre : les rachats en attente sont alors payés d'abord (chaque paiement retire autant
+des comptes que de Bitcoin, la réserve libre ne diminue pas), puis le déplacement suit.
 
 Signatures post-quantiques : chaque validateur a une clé ML-DSA-65 (FIPS 204) enregistrée (dans la genèse, ou par
 `RegisterPqKey` avant `Join`, qui est refusé sans). Ses propositions, votes et précommits portent une signature
@@ -302,21 +328,56 @@ ne suffisait pas au-delà de 20 validateurs.
 Limites Bitcoin : une transaction standard pèse au plus 400 000 unités ; avec 100 validateurs (67 signatures), une
 entrée pèse environ 7 900 unités, soit une cinquantaine d'entrées par transaction. Le frais de minage d'une
 transaction de la caisse est `max(withdrawal_fee_sats, fee_rate_sat_vb × vsize)`, calculé sur son poids exact ; il
-est prélevé sur le montant d'un rachat, et passé en perte de réserve pour un déplacement ou une fusion. Les ponts
-refusent de construire une transaction sous 1 sat par vbyte ou au-dessus du poids standard.
+est prélevé sur le montant d'un rachat, et passé en perte de réserve pour un déplacement ou une fusion. Les ponts ne
+construisent ni ne cosignent un déplacement, une fusion ou un balayage dont le frais dépasse la réserve libre (les
+sats engagés appartiennent aux rachats en attente), ni dont la sortie vaudrait moins que le frais de la dépenser. Si
+la réserve libre a diminué entre la signature et l'attestation (un rachat engagé entre-temps), la chaîne ne passe en
+perte que la réserve libre ; le reste demeure dans les comptes et la chaîne le journalise (limite connue). Les ponts
+refusent de construire une transaction sous 1 sat par vbyte (`fee_rate_sat_vb ≥ 1` exigé) ou au-dessus du poids
+standard. `withdrawal_fee_sats` et `fee_rate_sat_vb` sont des paramètres du réseau : tous les ponts doivent avoir les
+mêmes, sinon leurs vérifications divergent et les transactions de la caisse ne réunissent pas le quorum (aucune perte,
+mais plus de retraits).
 
-Pour que tout paiement et le déplacement tiennent en une transaction, la caisse garde au plus `k` sorties, `k` étant
-le nombre d'entrées d'une transaction standard à deux sorties (ou `max_reserve_utxos` s'il est plus petit). Au-delà,
-le coordinateur fusionne ses `k` plus petites sorties en une sortie de la même adresse ; un cosignataire ne signe que
-si sa propre vue dépasse `k` et que la fusion dépense exactement `k` de ses sorties. Une fois la fusion confirmée,
-chaque validateur actif l'atteste (`AttestConsolidation { btc_txid, fee_sats }`) ; au quorum, le frais est passé en
-perte de réserve. Une sortie qui vaut moins que le frais de sa propre entrée (de la poussière envoyée par n'importe
-qui) n'est jamais dépensée.
+Un paiement de rachat a la forme que chaque pont reconstruit : les entrées, la plus grosse d'abord (le moins d'entrées
+et de frais possible) ; la sortie 0 paie `payout − frais` au script du rachat ; la sortie 1 est un `OP_RETURN` de
+19 octets, `"btcf-redeem"` puis l'identifiant du rachat en 8 octets gros-boutistes (jamais lu comme un message
+d'émission, qui en fait 32) ; une éventuelle sortie 2 rend la monnaie au multisig payeur. Une monnaie qui coûterait plus
+à dépenser qu'elle ne vaut n'est jamais créée : une entrée de plus est prise à la place. Un rachat n'est attesté
+réglé que si sa transaction a exactement cette forme, avec son identifiant, le frais exact de son poids, et que la
+caisse y perd exactement `payout` : ni un autre paiement vers le même script, ni un déplacement, ni une fusion ne
+peuvent le régler. Chaque pont retient l'« ancre » de chaque paiement qu'il signe : la première entrée de la première
+version. Il ne signe une autre version que si elle dépense aussi l'ancre (ou une fois l'ancre dépensée par autre chose
+et aucune version signée connue de Bitcoin), de sorte qu'une seule version peut être confirmée. Le coordinateur
+reconstruit avec l'ancre en première entrée, la sienne ou, s'il n'a rien signé (nouveau coordinateur), celle que le
+plus de cosignataires ont retenue ; un cosignataire accepte n'importe quelle première entrée, le reste étant
+déterminé. Un rachat que les cosignataires refusent ne retient pas les suivants. Un rachat est remboursé (§4.2) quand
+son paiement, tel que construit à partir des sorties de la caisse, coûterait plus de frais qu'il ne vaut, laisserait
+une monnaie que la caisse ne pourrait jamais dépenser, ou dépasserait le poids standard alors qu'aucune fusion n'est
+possible ; ce jugement n'est porté que sur une vue stable (aucune fusion due, aucune transaction du pont en vol) et
+seulement s'il tient depuis `btc_confirmations` blocs (un nœud Bitcoin en retard d'un bloc ne voit pas tout). Une
+caisse momentanément à court de sorties fait seulement attendre. Chaque pont parcourt aussi les 144 derniers blocs
+Bitcoin : un paiement portant le mémo d'un rachat et dépensant la caisse y est trouvé même si seuls des validateurs
+partis depuis l'ont signé ; il est alors attesté réglé, et le rachat n'est jamais remboursé.
+
+La caisse ne dépense que ses propres sorties : les émissions créditées et les sorties des transactions qu'elle a
+signées (monnaie, déplacements, fusions, balayages : une transaction que le pont a signée, que la chaîne a
+enregistrée, ou dont la première entrée dépense un multisig que la chaîne nomme ; le pont garde cette liste d'une
+exécution à l'autre). Ce que n'importe qui envoie d'autre à une adresse de la caisse
+n'est pas dans les comptes : jamais dépensé, il ne peut faire payer de frais à la réserve. Pour que tout paiement et
+le déplacement tiennent en une transaction, la caisse garde au plus `k` sorties, `k` étant le nombre d'entrées d'une
+transaction standard à trois sorties (paiement, mémo, monnaie) (ou `max_reserve_utxos` s'il est plus petit). Au-delà,
+le coordinateur fusionne ses `k` plus petites sorties (ou les `k` plus grosses si les plus petites ne couvrent pas le
+frais de la fusion plus une sortie qui vaille d'être dépensée) en une sortie de la même adresse ; un cosignataire ne
+signe que si sa propre vue dépasse `k` et que la fusion dépense exactement `k` de ses sorties. Une fusion qui échoue
+ne bloque ni les paiements ni le déplacement. Une fois la fusion confirmée, chaque validateur actif l'atteste
+(`AttestConsolidation { btc_txid, fee_sats }`) ; au quorum, le frais est passé en perte de réserve. Le balayage d'un
+multisig quitté (vers `custody` ou la cible du déplacement), ou une fusion d'un multisig quitté vers lui-même (confirmée
+juste avant le déplacement), s'atteste de la même façon. Une sortie qui vaut moins que le frais de sa propre entrée
+n'est jamais dépensée.
 
 Une transaction Bitcoin ne justifie qu'une opération : la chaîne enregistre le txid de chaque règlement, déplacement
-ou fusion (`btc_spends`) et refuse toute attestation qui le réutilise. Un paiement de rachat verse le montant dans sa
-première sortie ; chaque entrée dépense la sortie Taproot d'un multisig de la caisse, par sa feuille et son bloc de
-contrôle.
+ou fusion (`btc_spends`) et refuse toute attestation qui le réutilise. Chaque entrée d'une transaction de la caisse
+dépense la sortie Taproot d'un multisig de la caisse, par sa feuille et son bloc de contrôle.
 
 L'adresse du compte BTCf existe avant le dépôt. Une transaction Bitcoin d'émission contient, dans le même message :
 
@@ -355,8 +416,12 @@ dépôt échoue structurellement.
   correspondante au changement d'époque, au profit de tous les détenteurs au prorata.
 - **Supply nulle.** Si toute la supply est rachetée, les frais de rachat accumulés restent dans la réserve ; le dépôt
   suivant est émis à 1:1 (règle de genèse) et ce reliquat le couvre en plus.
-- **Réserve libre nulle avec supply non nulle** (dépréciation totale) : plus aucun cours ne peut être établi, dépôts et
-  remboursements échouent (`ReserveEmpty`) jusqu'à une réévaluation votée.
+- **Réserve libre nulle avec supply non nulle** (dépréciation totale, ou, rarement, frais de minage d'un déplacement
+  ou d'une fusion signé avant qu'un rachat engage le reste de la réserve) : plus aucun cours ne peut être établi,
+  dépôts et remboursements échouent (`ReserveEmpty`) jusqu'à une réévaluation votée. Dans le second cas, la part du
+  frais que la réserve libre ne couvrait pas reste dans les comptes : le dernier rachat payé peut manquer d'autant de
+  sats sur Bitcoin (limite connue, journalisée par la chaîne). Un remboursement près d'une réserve libre nulle émet
+  beaucoup de fsat, mais leur valeur au cours du moment reste exactement `payout` sats : aucune valeur n'est créée.
 - **Dépôt Bitcoin inférieur à `min_deposit_sats`** ou n'émettant aucun fsat : non créditable par le moteur ; il reste
   sous séquestre et relève d'une décision du quorum (restitution hors protocole ou réévaluation de réserve).
 - **Horizon du plafond de supply.** À 4 %/an à partir de 21 millions de BTCf, `S` atteint `MAX_SUPPLY` après environ

@@ -40,7 +40,10 @@ pub const MAX_RECENT_BLOCKHASHES: usize = 150;
 /// Longest Bitcoin output script a redemption may designate.
 pub const MAX_SCRIPT_LEN: usize = 80;
 /// Encoding of [`Runtime::snapshot`]. 2: Bitcoin transactions already recorded (`btc_spends`).
-pub const SNAPSHOT_VERSION: u32 = 2;
+/// 3: the multisig the reserve is moving to, fixed for the whole move.
+pub const SNAPSHOT_VERSION: u32 = 3;
+/// Multisigs the reserve left that the chain keeps (see [`Runtime::retired_custodies`]).
+pub const RETIRED_KEPT: usize = 4;
 
 /// What [`Runtime::seal`] overwrote: with it, a sealed state gives back the state that its block
 /// header committed to ([`Runtime::unsealed`]).
@@ -348,8 +351,12 @@ pub struct Runtime {
     /// The multisig that holds the reserve now. When the active validators change it differs
     /// from [`Runtime::target_custody`] until the bridges have moved the reserve (`AttestRotation`).
     custody: Custody,
-    /// The multisig before the last rotation: payments it made before the move stay verifiable.
-    retired: Option<Custody>,
+    /// The multisigs the reserve left, most recent first (at most [`RETIRED_KEPT`]): payments
+    /// they made before a move stay verifiable, and what reaches them later is moved on.
+    retired: Vec<Custody>,
+    /// The multisig the reserve is moving to, fixed when the move starts (see
+    /// [`Runtime::target_custody`]).
+    moving_to: Option<Custody>,
     /// Every Bitcoin transaction a settlement, a reserve move or a merge was recorded for: one
     /// Bitcoin transaction can never account for two of them (a payment replayed for another
     /// redemption to the same address, an old move replayed when the same multisigs alternate).
@@ -489,7 +496,8 @@ impl Runtime {
             pq_keys: Arc::new(pq_keys),
             btc_keys,
             custody,
-            retired: None,
+            retired: Vec::new(),
+            moving_to: None,
             btc_spends: Arc::default(),
             genesis_hash,
             fee_per_signature: genesis.fee_per_signature,
@@ -534,8 +542,18 @@ impl Runtime {
         &self.custody
     }
 
-    pub fn retired_custody(&self) -> Option<&Custody> {
-        self.retired.as_ref()
+    /// The multisigs the reserve left, most recent first.
+    pub fn retired_custodies(&self) -> &[Custody] {
+        &self.retired
+    }
+
+    /// Keeps `c` among the multisigs the reserve left, first, unless it holds the reserve.
+    fn retire(&mut self, c: Custody) {
+        self.retired.retain(|r| *r != c && *r != self.custody);
+        if c != self.custody && !c.keys.is_empty() {
+            self.retired.insert(0, c);
+        }
+        self.retired.truncate(RETIRED_KEPT);
     }
 
     /// Has Bitcoin transaction `txid` already been recorded (settlement, move or merge)?
@@ -554,9 +572,59 @@ impl Runtime {
         }
     }
 
-    /// The multisig the reserve must be in: the Bitcoin keys of the active validators.
-    pub fn target_custody(&self) -> Custody {
+    /// The multisig of the active validators' Bitcoin keys.
+    pub fn active_custody(&self) -> Custody {
         Custody::of(self.bank.validators().keys().filter_map(|v| self.btc_keys.get(v).copied()))
+    }
+
+    /// The multisig the reserve must be in: the active validators' one when the current move
+    /// started, or the custody itself when no move is under way. It stays the target until the
+    /// bridges have moved the reserve (`AttestRotation`) even if the validators change again
+    /// meanwhile, the next move following: a move in flight towards a multisig the chain no
+    /// longer named would leave the reserve in neither.
+    pub fn target_custody(&self) -> Custody {
+        self.moving_to.clone().unwrap_or_else(|| self.custody.clone())
+    }
+
+    /// Writes down the miners' fee of a reserve move or merge, at most the uncommitted reserve:
+    /// committed sats belong to pending redemptions. A fee the books cannot take (the reserve
+    /// almost all committed) must not block the move it paid for, or redemptions waiting for
+    /// that move would wait forever; the remainder stays on the books and is logged.
+    fn write_down_fee(&mut self, fee_sats: u64, by: &[Pubkey], logs: &mut Vec<String>) -> Result<(), TxError> {
+        let free = self.bank.ledger().reserve_free().map_err(|e| TxError::Bank(format!("{e:?}")))?;
+        let booked = fee_sats.min(free);
+        if booked > 0 {
+            self.bank.write_down_reserve(booked, by)?;
+        }
+        if booked < fee_sats {
+            logs.push(format!("{} sats of Bitcoin fee not written down: the rest of the reserve is committed", fee_sats - booked));
+        }
+        Ok(())
+    }
+
+    /// Starts a move when none is under way and the active validators' multisig is not the custody.
+    fn start_move(&mut self) {
+        if self.moving_to.is_none() {
+            let next = self.active_custody();
+            if next != self.custody && !next.keys.is_empty() {
+                self.moving_to = Some(next);
+            }
+        }
+    }
+
+    /// Governance replaced the validators: the move, if any, now goes to their multisig (the one
+    /// it went to may need a key that is lost). The abandoned target joins the multisigs the
+    /// reserve left, so that a version of the move that still confirms towards it is moved on.
+    fn redirect_move(&mut self) {
+        let next = self.active_custody();
+        if let Some(old) = self.moving_to.take() {
+            if old != next {
+                self.retire(old);
+            } else {
+                self.moving_to = Some(old);
+            }
+        }
+        self.start_move();
     }
 
     pub fn account(&self, key: &Pubkey) -> Account {
@@ -907,6 +975,7 @@ impl Runtime {
             logs.push(format!("seated {} validator(s) into the signing set", seated.len()));
         }
         self.btc_keys.extend(seated);
+        self.start_move();
         logs.push(format!(
             "epoch {} closed: emission {} fsat (validators {}, stakers {})",
             o.report.epoch, o.report.emission, o.report.validator_minted, o.report.staker_minted
@@ -966,7 +1035,9 @@ impl Runtime {
         let keys_ok = rt.pq_keys.values().all(|k| pq::is_valid_public_key(k))
             && distinct_x(rt.btc_keys.values())
             && distinct_x(&rt.custody.keys)
-            && rt.retired.as_ref().is_none_or(|r| distinct_x(&r.keys));
+            && rt.retired.iter().chain(&rt.moving_to).all(|r| distinct_x(&r.keys))
+            && rt.retired.len() <= RETIRED_KEPT
+            && !rt.retired.contains(&rt.custody);
         if !keys_ok || rt.accounts.values().any(|a| *a == Account::default()) {
             return Err(SnapshotError::Inconsistent);
         }
@@ -1153,7 +1224,7 @@ impl Runtime {
                             self.custody
                                 .keys
                                 .iter()
-                                .chain(self.retired.iter().flat_map(|c| c.keys.iter()))
+                                .chain(self.retired.iter().chain(&self.moving_to).flat_map(|c| c.keys.iter()))
                                 .copied()
                                 .filter(|k| Some(*k) != own),
                         )
@@ -1177,6 +1248,7 @@ impl Runtime {
                     let who = ix.writable_signer(0)?;
                     self.bank.resign(who)?;
                     self.bonds.remove(&who);
+                    self.start_move();
                     logs.push(format!("validator {who} stopped; bond unlocked"));
                 }
                 BankInstruction::AdvanceEpoch => {
@@ -1194,6 +1266,7 @@ impl Runtime {
                 }
                 BankInstruction::SetValidators { validators } => {
                     self.bank.set_validators(validators, &ix.attesters(0)?)?;
+                    self.redirect_move();
                     logs.push(format!("federation replaced: {} validators", validators.len()));
                 }
                 BankInstruction::AttestDeposit { txid, vout, sats } => {
@@ -1240,9 +1313,11 @@ impl Runtime {
                     if next == self.custody || next.hash() != *target || next.keys.is_empty() {
                         return Err(TxError::Bank("StaleRotation".into()));
                     }
-                    // Nothing to move: only an empty reserve may change hands without a Bitcoin transaction.
-                    if *btc_txid == [0; 32] && (*fee_sats != 0 || self.bank.ledger().reserve_total != 0) {
-                        return Err(TxError::Bank("ReserveNotEmpty".into()));
+                    // Nothing worth moving (no reserve, or only outputs that would cost more than
+                    // they bring): the custody changes hands without a Bitcoin transaction, and
+                    // what the old multisig holds is moved on once that pays (`retired`).
+                    if *btc_txid == [0; 32] && *fee_sats != 0 {
+                        return Err(TxError::Bank("FeeWithoutTransaction".into()));
                     }
                     self.unused_btc_tx(btc_txid)?;
                     // Attestations towards a multisig that is no longer the target can never add up.
@@ -1251,14 +1326,17 @@ impl Runtime {
                     match self.attest(key, validator)? {
                         Some(by) => {
                             // The miners' fee leaves the reserve: a loss shared by all holders.
-                            if *fee_sats > 0 {
-                                self.bank.write_down_reserve(*fee_sats, &by)?;
-                            }
+                            self.write_down_fee(*fee_sats, &by, logs)?;
                             if *btc_txid != [0; 32] {
                                 self.record_btc_spend(*btc_txid);
                             }
-                            self.retired = Some(std::mem::replace(&mut self.custody, next));
-                            self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { .. } | Attestation::Consolidation { .. }));
+                            let old = std::mem::replace(&mut self.custody, next);
+                            self.retire(old);
+                            self.moving_to = None;
+                            self.start_move();
+                            // Merges keep their attestations: one confirmed just before the move
+                            // is still attested, as a merge of the previous multisig.
+                            self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { .. }));
                             logs.push(format!(
                                 "reserve moved to the {}-of-{} multisig of the active validators by bitcoin tx {} (fee {fee_sats} sats)",
                                 self.custody.threshold,
@@ -1293,9 +1371,7 @@ impl Runtime {
                     self.unused_btc_tx(btc_txid)?;
                     match self.attest(Attestation::Consolidation { btc_txid: *btc_txid, fee_sats: *fee_sats }, validator)? {
                         Some(by) => {
-                            if *fee_sats > 0 {
-                                self.bank.write_down_reserve(*fee_sats, &by)?;
-                            }
+                            self.write_down_fee(*fee_sats, &by, logs)?;
                             self.record_btc_spend(*btc_txid);
                             self.attestations.retain(|a, _| !matches!(a, Attestation::Consolidation { btc_txid: t, .. } if t == btc_txid));
                             logs.push(format!("reserve outputs merged by bitcoin tx {} (fee {fee_sats} sats)", txid_hex(btc_txid)));
@@ -1427,6 +1503,10 @@ impl Runtime {
         h.update(pq_keys);
         section(&mut h, b"btc-keys", self.btc_keys.iter().map(|(k, key)| [k.as_ref(), key.as_slice()].concat()));
         section(&mut h, b"custody", std::iter::once(&self.custody).chain(&self.retired).map(|c| c.hash().to_vec()));
+        // Absent while no move is under way.
+        if let Some(next) = &self.moving_to {
+            section(&mut h, b"moving-to", std::iter::once(next.hash().to_vec()));
+        }
         // Absent while empty: a state without one hashes as before the set existed.
         if !self.btc_spends.is_empty() {
             section(&mut h, b"btc-spends", self.btc_spends.iter().map(|t| t.to_vec()));

@@ -476,15 +476,15 @@ fn the_reserve_multisig_follows_the_active_validators() {
     };
     let stale = first.hash();
     assert_eq!(attest(&mut c, &v[0], [7; 32], stale), Err(TxError::Bank("StaleRotation".into())));
-    let tx = c.tx(&[ix::attest_rotation([0; 32], 0, next.hash(), &v[0].pubkey())], &[&v[0]]);
-    assert_eq!(c.run(&tx), Err(TxError::Bank("ReserveNotEmpty".into())), "a full reserve moves by a Bitcoin transaction");
+    let tx = c.tx(&[ix::attest_rotation([0; 32], 1_000, next.hash(), &v[0].pubkey())], &[&v[0]]);
+    assert_eq!(c.run(&tx), Err(TxError::Bank("FeeWithoutTransaction".into())), "no Bitcoin transaction, no fee");
     assert!(attest(&mut c, &v[3], [7; 32], next.hash()).is_err(), "a validator that left does not attest");
     assert_eq!(attest(&mut c, &v[0], [7; 32], next.hash()).unwrap().status, Ok(()));
     assert_eq!(attest(&mut c, &v[1], [7; 32], next.hash()).unwrap().status, Ok(()));
     assert_eq!(c.rt.custody(), &first);
     assert_eq!(attest(&mut c, &v[2], [7; 32], next.hash()).unwrap().status, Ok(()));
     assert_eq!(c.rt.custody(), &next, "3 of 3 attested: the new multisig holds the reserve");
-    assert_eq!(c.rt.retired_custody(), Some(&first));
+    assert_eq!(c.rt.retired_custodies(), [first]);
     assert_eq!(c.rt.target_custody(), next);
     assert_eq!(c.rt.bank().ledger().reserve_total, UNIT - 1_000, "the miners' fee is written off");
     assert!(c.rt.attestations().is_empty());
@@ -543,6 +543,97 @@ fn a_merge_of_reserve_outputs_writes_its_fee_off_once() {
     assert!(c.rt.attestations().is_empty(), "the other fee's attestation is dropped with it");
     assert_ne!(c.rt.state_hash(), before);
     assert_eq!(attest(&mut c, &v[2], [9; 32], 700), Err(TxError::Bank("BitcoinTxAlreadyUsed".into())), "counted once");
+}
+
+#[test]
+fn a_reserve_fee_never_eats_into_committed_redemptions() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([65; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    let all = c.rt.account(&alice.pubkey()).btcf;
+    let p2wpkh = [vec![0x00, 0x14], vec![2; 20]].concat();
+    let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), all / 2, 0, p2wpkh)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let l = c.rt.bank().ledger();
+    let (free, committed) = (l.reserve_free().unwrap(), l.reserve_committed);
+    assert!(free > 0 && committed > 0);
+    // A merge whose fee is more than the uncommitted reserve still completes.
+    for k in &v[..3] {
+        let tx = c.tx(&[ix::attest_consolidation([9; 32], free + 500, &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    let l = c.rt.bank().ledger();
+    assert!(c.rt.btc_spent(&[9; 32]));
+    assert_eq!(l.reserve_committed, committed, "the redemption keeps its sats");
+    assert_eq!(l.reserve_total, committed, "only the uncommitted reserve is written down");
+}
+
+#[test]
+fn a_move_keeps_its_target_when_the_validators_change_again() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([64; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    let first = c.rt.custody().clone();
+    let leave = |c: &mut Chain, k: &Keypair| {
+        let tx = c.tx(&[ix::transfer(&alice.pubkey(), &k.pubkey(), 1_000)], &[&alice]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+        let tx = c.tx(&[ix::leave(&k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    };
+    leave(&mut c, &v[3]);
+    let next = c.rt.target_custody();
+    assert_eq!(next.keys.len(), 3);
+    // Another one leaves during the move: its Bitcoin transaction may already be on its way to
+    // `next`, so the chain keeps naming `next` until the move is attested.
+    leave(&mut c, &v[2]);
+    assert_eq!(c.rt.target_custody(), next, "the move keeps its target");
+    assert_eq!(c.rt.active_custody().keys.len(), 2);
+    for k in &v[..2] {
+        let tx = c.tx(&[ix::attest_rotation([7; 32], 1_000, next.hash(), &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    assert_eq!(c.rt.custody(), &next, "2 of the 2 validators left attested");
+    assert_eq!(c.rt.retired_custodies(), [first.clone()]);
+    let last = c.rt.target_custody();
+    assert_eq!(last, c.rt.active_custody(), "then the next move starts, towards the two left");
+    assert_ne!(last, next);
+    // Nothing worth moving (say only dust is left): the custody changes hands without a Bitcoin
+    // transaction, and both multisigs the reserve left stay known, so that what reached them
+    // late can still be moved on.
+    let total = c.rt.bank().ledger().reserve_total;
+    for k in &v[..2] {
+        let tx = c.tx(&[ix::attest_rotation([0; 32], 0, last.hash(), &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    assert_eq!(c.rt.custody(), &last);
+    assert_eq!(c.rt.retired_custodies(), [next, first]);
+    assert_eq!(c.rt.bank().ledger().reserve_total, total, "nothing written off");
+}
+
+#[test]
+fn governance_redirects_a_move_towards_a_multisig_it_replaced() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([66; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    let first = c.rt.custody().clone();
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &v[3].pubkey(), 1_000)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let tx = c.tx(&[ix::leave(&v[3].pubkey())], &[&v[3]]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let abandoned = c.rt.target_custody();
+    assert_eq!(abandoned.keys.len(), 3);
+    // v2 lost its Bitcoin key: a 3-of-3 multisig with it could never spend. Governance drops it.
+    let by: Vec<_> = v[..3].iter().map(|k| k.pubkey()).collect();
+    let tx = c.tx(&[ix::set_validators(vec![v[0].pubkey(), v[1].pubkey()], &by)], &[&v[0], &v[1], &v[2]]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let target = c.rt.target_custody();
+    assert_eq!(target, c.rt.active_custody(), "the move now goes to the validators governance named");
+    assert_eq!(target.keys.len(), 2);
+    assert_eq!(c.rt.custody(), &first);
+    assert_eq!(c.rt.retired_custodies(), [abandoned], "a version towards the old target is moved on");
 }
 
 #[test]
@@ -738,7 +829,7 @@ fn declare_signer_rejects_custody_and_retired_bitcoin_key_collisions() {
     for k in &v[..3] {
         assert_eq!(c.run(&c.tx(&[ix::attest_rotation([0xaa; 32], 500, target, &k.pubkey())], &[k])).unwrap().status, Ok(()));
     }
-    assert!(c.rt.retired_custody().is_some_and(|r| r.keys.contains(&btc_key(4))));
+    assert!(c.rt.retired_custodies().iter().any(|r| r.keys.contains(&btc_key(4))));
 
     // v[3] and bob join as candidates and complete 20 probation checks.
     let v3_pq = c.protect(&v[3], 4);

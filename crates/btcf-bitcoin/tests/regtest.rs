@@ -141,6 +141,8 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
         max_fee_sats: 1_000,
         fee_rate: 0,
         destination,
+        // As a redemption carries it: Bitcoin Core relays and mines it.
+        memo: [&b"btcf-redeem"[..], &7u64.to_be_bytes()].concat(),
     };
     let mut a = build_withdrawal_psbt(&fed, &utxos, &w).unwrap();
     let mut b = a.clone();
@@ -188,7 +190,7 @@ fn hundred_validators(rpc: &BitcoinRpc, wallet: &BitcoinRpc, mining: &str) {
         .require_network(Network::Regtest)
         .unwrap()
         .script_pubkey();
-    let w = Withdrawal { payout_sats: 1_500_000, fee_sats: 5_000, max_fee_sats: 5_000, fee_rate: 0, destination };
+    let w = Withdrawal { payout_sats: 1_500_000, fee_sats: 5_000, max_fee_sats: 5_000, fee_rate: 0, destination, memo: vec![] };
     let unsigned = build_withdrawal_psbt(&fed, &utxos, &w).unwrap();
     assert_eq!(unsigned.inputs.len(), 2);
     let mut parts = vec![];

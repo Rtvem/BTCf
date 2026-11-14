@@ -87,7 +87,7 @@ btcf-bridge run --dir .localnet/v0 --config .localnet/bridge.json \
 | `--confirmations N` | `2` | confirmations Bitcoin exigées avant attestation |
 | `--min-deposit N` | `10000` | dépôt minimal, en sats |
 | `--withdrawal-fee N` | `1000` | frais de retrait minimaux, en sats |
-| `--fee-rate N` | `2` | taux de frais cible en sat/vB |
+| `--fee-rate N` | `2` | taux de frais cible en sat/vB (au moins 1 ; le même sur tous les ponts, comme `--withdrawal-fee`) |
 | `--max-reserve-utxos N` | `0` | nombre d’UTXO de la caisse au-delà duquel les ponts les fusionnent (`0` : automatique, ce qu’une transaction standard à deux sorties peut dépenser ; une valeur plus grande est ramenée à ce plafond) |
 | `--start-height N` | `0` | hauteur Bitcoin de départ (utile sur Signet) |
 
