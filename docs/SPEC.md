@@ -276,7 +276,8 @@ ne cosigne qu'une transaction identique. Une fois confirmée, chaque validateur 
 poids ; seul le déplacement porte ce mémo : ni un paiement de rachat (son propre mémo, §8), ni une fusion, ni le
 balayage d'un multisig quitté (une sortie, sans mémo) ne passent pour lui, même quand les mêmes multisigs alternent.
 Au quorum, `custody` devient la cible et l'ancien multisig rejoint en tête la liste des multisigs quittés (`retired`,
-les `RETIRED_KEPT` = 4 derniers) : les paiements qu'ils ont faits juste avant restent vérifiables, et les frais sont
+les `RETIRED_KEPT` = 4 derniers ; un multisig qui redevient cible ou `custody` en sort : `retired` ne contient jamais
+la cible ni `custody`) : les paiements qu'ils ont faits juste avant restent vérifiables, et les frais sont
 constatés en dépréciation de réserve. Ce qui arrive ensuite à l'adresse d'un multisig quitté et appartient à la caisse
 (une émission envoyée à l'ancienne adresse, que les ponts créditent encore ; la monnaie d'un paiement confirmé après
 le déplacement ; ce qu'une version antérieure du déplacement a laissé) est déplacé par ses détenteurs vers la
@@ -357,7 +358,9 @@ possible ; ce jugement n'est porté que sur une vue stable (aucune fusion due, a
 seulement s'il tient depuis `btc_confirmations` blocs (un nœud Bitcoin en retard d'un bloc ne voit pas tout). Une
 caisse momentanément à court de sorties fait seulement attendre. Chaque pont parcourt aussi les 144 derniers blocs
 Bitcoin : un paiement portant le mémo d'un rachat et dépensant la caisse y est trouvé même si seuls des validateurs
-partis depuis l'ont signé ; il est alors attesté réglé, et le rachat n'est jamais remboursé.
+partis depuis l'ont signé ; il est alors attesté réglé, et le rachat n'est jamais remboursé. Tant que ce paiement est
+dans ce parcours, le coordinateur n'en construit pas d'autre et les cosignataires refusent d'en signer un. Pour
+l'ancre, seules les dépenses confirmées comptent (une dépense encore dans le mempool peut être remplacée).
 
 La caisse ne dépense que ses propres sorties : les émissions créditées et les sorties des transactions qu'elle a
 signées (monnaie, déplacements, fusions, balayages : une transaction que le pont a signée, que la chaîne a

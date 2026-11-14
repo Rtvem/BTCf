@@ -92,8 +92,22 @@ est inutilisable). Les clés Bitcoin ne sont pas rassemblées : chaque validateu
 - Un remboursement fondé sur les sorties de la caisse (paiement trop cher ou monnaie indépensable) n'est attesté que
   sur une vue stable (aucune fusion due, aucune transaction du pont en vol) et s'il tient depuis `confirmations`
   blocs. Un balayage confirmé après que son multisig source est sorti des 4 derniers ne peut plus être attesté (son
-  frais n'est pas passé en perte) ; sa sortie reste dépensable pour les ponts qui l'ont signé ou vu (limite connue,
-  il faut 4 déplacements pendant la confirmation d'un seul balayage).
+  frais n'est pas passé en perte) ; sa sortie reste dépensable pour les ponts qui l'ont signé ou vu (limite connue).
+  Les ponts n'attestent pas de déplacement vide tant qu'un balayage est en vol ou récemment miné, mais deux
+  déplacements réels pendant la confirmation d'un balayage, quand la liste est pleine, suffisent à le faire sortir.
+- Un multisig vers lequel la réserve revient (A→B→A) devient la cible, et sort de la liste des multisigs quittés : les
+  deux listes ne se recoupent jamais (un pont balaierait sinon la cible dans elle-même). Si le quorum baisse sous les
+  attestations déjà enregistrées (un validateur part), l'un des attestataires peut les compléter en réattestant.
+- Un paiement vu dans un bloc récent (avec le mémo du rachat, dépensant la caisse) suspend toute nouvelle version : le
+  coordinateur ne le reconstruit pas et les cosignataires le refusent, pendant que son règlement est attesté. Les
+  dépenses non confirmées d'une ancre ne comptent pas : une version retenue par celui qui a réuni les signatures ne
+  peut pas être confirmée à côté d'une seconde. Un paiement que le nœud Bitcoin ne connaît plus est reconstruit autour
+  de la même ancre.
+- Limite connue : si les rachats en attente engagent presque toute la réserve libre (moins que le frais d'un
+  déplacement signé avant eux), le dernier peut manquer d'autant sur Bitcoin et ne pas être remboursable tant que la
+  réserve libre est nulle et l'offre non nulle (le prix de remboursement divise par la réserve libre) ; ses sats restent
+  engagés, rien n'est perdu ni payé deux fois. Les ponts évitent le cas en n'émettant pas de déplacement dont le frais
+  dépasse la réserve libre, mais une course entre la signature et l'attestation reste possible.
 - Le déplacement porte un mémo (`"btcf-rotate"` + hash de la cible) : un balayage ou une fusion signé puis retenu ne peut
   pas être présenté plus tard comme le déplacement de la réserve (scénario A→B→A→B), ce qui aurait laissé la réserve
   derrière. La gouvernance (`SetValidators`) peut rediriger un déplacement vers un autre multisig (cible dont une clé

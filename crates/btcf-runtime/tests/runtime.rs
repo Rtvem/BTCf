@@ -637,6 +637,58 @@ fn governance_redirects_a_move_towards_a_multisig_it_replaced() {
 }
 
 #[test]
+fn a_multisig_the_reserve_goes_back_to_is_a_target_not_a_retired_one() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([67; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    let first = c.rt.custody().clone();
+    let tx = c.tx(&[ix::transfer(&alice.pubkey(), &v[3].pubkey(), 1_000)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let tx = c.tx(&[ix::leave(&v[3].pubkey())], &[&v[3]]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let next = c.rt.target_custody();
+    for k in &v[..3] {
+        let tx = c.tx(&[ix::attest_rotation([5; 32], 1_000, next.hash(), &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    assert_eq!(c.rt.custody(), &next);
+    assert_eq!(c.rt.retired_custodies(), [first.clone()]);
+    // Governance seats the four again: the reserve goes back to the multisig it left.
+    let by: Vec<_> = v[..3].iter().map(|k| k.pubkey()).collect();
+    let all: Vec<_> = v.iter().map(|k| k.pubkey()).collect();
+    let tx = c.tx(&[ix::set_validators(all, &by)], &[&v[0], &v[1], &v[2]]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert_eq!(c.rt.target_custody(), first);
+    assert!(c.rt.retired_custodies().is_empty(), "the target is not also a multisig to sweep");
+}
+
+#[test]
+fn an_attestation_completes_when_a_departure_lowers_the_quorum_below_its_attesters() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([68; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    for k in &v[..2] {
+        let tx = c.tx(&[ix::attest_consolidation([8; 32], 0, &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    assert!(!c.rt.btc_spent(&[8; 32]));
+    // Two validators leave: the quorum of the two left is 2, and both already attested.
+    for k in [&v[3], &v[2]] {
+        let tx = c.tx(&[ix::transfer(&alice.pubkey(), &k.pubkey(), 1_000)], &[&alice]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+        let tx = c.tx(&[ix::leave(&k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    }
+    assert!(!c.rt.btc_spent(&[8; 32]));
+    // One of them attesting again completes it; before, nobody could.
+    let tx = c.tx(&[ix::attest_consolidation([8; 32], 0, &v[0].pubkey())], &[&v[0]]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert!(c.rt.btc_spent(&[8; 32]));
+}
+
+#[test]
 fn a_seated_candidate_brings_its_bitcoin_key_into_the_reserve_multisig() {
     let mut c = Chain::with_bitcoin(4);
     let v = c.first(4);

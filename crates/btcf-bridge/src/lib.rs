@@ -207,6 +207,9 @@ pub struct Shared {
     pub nodes: Vec<RpcClient>,
     state_path: PathBuf,
     pub state: Mutex<State>,
+    /// Pending redemptions with a payment of the reserve in the recent blocks (set by the block
+    /// scan each step): no other version of their payment is built or co-signed meanwhile.
+    paid_seen: Mutex<BTreeSet<u64>>,
 }
 
 pub struct Bridge {
@@ -483,8 +486,14 @@ impl Shared {
     /// payment. A reserve short of outputs for now (in flight, not yet confirmed) is a wait.
     /// So is a payment over the standard weight while no merge can bring the outputs down
     /// (`merge_blocked`).
-    pub fn unpayable_from(&self, fed: &Federation, utxos: &[ReserveUtxo], r: &Redeem, merge_blocked: bool) -> Option<String> {
-        let x = withdrawal::build_withdrawal_psbt(fed, utxos, &self.withdrawal(r)).err()?.to_string();
+    /// With the `anchor` of a version already signed, as the coordinator builds the next one.
+    pub fn unpayable_from(&self, fed: &Federation, utxos: &[ReserveUtxo], r: &Redeem, merge_blocked: bool, anchor: Option<OutPoint>) -> Option<String> {
+        let w = self.withdrawal(r);
+        let built = match anchor {
+            Some(a) => withdrawal::build_withdrawal_psbt_from(fed, utxos, &w, a),
+            None => withdrawal::build_withdrawal_psbt(fed, utxos, &w),
+        };
+        let x = built.err()?.to_string();
         let refund = (x.starts_with("fee ") && !x.contains("below")) || x.starts_with("dust ") || (merge_blocked && x.contains(", over the standard"));
         refund.then_some(x)
     }
@@ -656,7 +665,9 @@ impl Shared {
         }
         if !v.anchor.is_empty() && !inputs.contains(&v.anchor) {
             let (anchor_txid, vout) = v.anchor.split_once(':').ok_or("anchor")?;
-            let unspent = self.btc.call("gettxout", json!([anchor_txid, vout.parse::<u32>().map_err(e)?, true])).map_err(e)?;
+            // Confirmed spends only: a spend still in the mempool can be replaced or dropped,
+            // and a version held back by whoever gathered its signatures could then confirm.
+            let unspent = self.btc.call("gettxout", json!([anchor_txid, vout.parse::<u32>().map_err(e)?, false])).map_err(e)?;
             if !unspent.is_null() {
                 return Err(format!("{key}: a signed version still spends {}; not signing one without it", v.anchor));
             }
@@ -696,7 +707,8 @@ impl Shared {
             return Ok(true);
         }
         let (txid, vout) = v.anchor.split_once(':').ok_or("anchor")?;
-        let unspent = self.btc.call("gettxout", json!([txid, vout.parse::<u32>().map_err(e)?, true])).map_err(e)?;
+        // Unconfirmed spends do not count (see `may_sign`).
+        let unspent = self.btc.call("gettxout", json!([txid, vout.parse::<u32>().map_err(e)?, false])).map_err(e)?;
         Ok(!unspent.is_null())
     }
 
@@ -711,6 +723,9 @@ impl Shared {
     pub fn cosign(&self, id: u64, psbt: &str) -> Result<String> {
         let view = self.view()?;
         let r = self.redeems()?.into_iter().find(|r| r.id == id).ok_or("unknown or already settled redemption")?;
+        if self.paid_seen.lock().unwrap().contains(&id) {
+            return Err(format!("redemption {id} was paid in a recent block; its settlement is being attested"));
+        }
         if let Some(why) = self.unpayable(&view.custody, &r)? {
             return Err(format!("redemption {id} is to be refunded: {why}"));
         }
@@ -959,7 +974,7 @@ impl Bridge {
         let state_path = state_dir.join("state.json");
         let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Ok(Self {
-            shared: Arc::new(Shared { cfg, validator, validator_pq, bitcoin_key, btc, nodes, state_path, state: Mutex::new(state) }),
+            shared: Arc::new(Shared { cfg, validator, validator_pq, bitcoin_key, btc, nodes, state_path, state: Mutex::new(state), paid_seen: Mutex::new(BTreeSet::new()) }),
             peers,
             dir: state_dir,
             watched: BTreeMap::new(),
@@ -983,15 +998,19 @@ impl Bridge {
         let s = self.shared.clone();
         let tip = s.btc.height().map_err(e)?;
         let from = tip.saturating_sub(SCAN_BLOCKS - 1);
-        self.scanned.retain(|h, _| (from..=tip).contains(h));
+        // Fetched blocks join `scanned` only once the descent reached a known block: a failure
+        // half way must not leave a gap below the tip that the next scan would skip over.
+        let mut fetched = BTreeMap::new();
         for h in (from..=tip).rev() {
             let hash = s.btc.call("getblockhash", json!([h])).map_err(e)?.as_str().ok_or("getblockhash")?.to_owned();
             if self.scanned.get(&h).is_some_and(|b| b.hash == hash) {
                 break;
             }
             let block = s.btc.call("getblock", json!([hash, 3])).map_err(e)?;
-            self.scanned.insert(h, BlockScan::of(hash, &block));
+            fetched.insert(h, BlockScan::of(hash, &block));
         }
+        self.scanned.retain(|h, _| (from..=tip).contains(h) && !fetched.contains_key(h));
+        self.scanned.extend(fetched);
         Ok(())
     }
 
@@ -1008,6 +1027,15 @@ impl Bridge {
             let tx = Txid::from_str(t).ok().and_then(|t| self.shared.btc.transaction(t).ok());
             tx.is_some_and(|tx| self.shared.reserve_inputs(&tx, &feds).is_ok())
         })
+    }
+
+    /// Records which pending redemptions were paid in the scanned blocks, for `coordinate` and
+    /// for `Shared::cosign`: a new coordinator, or one whose settlement attestation is still
+    /// short of its quorum, must not pay the same redemption from other outputs.
+    fn refresh_paid_seen(&self, view: &View) {
+        let Ok(redeems) = self.shared.redeems() else { return };
+        let seen = redeems.iter().map(|r| r.id).filter(|id| self.paid_recently(view, *id)).collect();
+        *self.shared.paid_seen.lock().unwrap() = seen;
     }
 
     /// Transactions of the scanned blocks moving the reserve to the multisig of hash `target`.
@@ -1042,6 +1070,9 @@ impl Bridge {
             Ok(v) => v,
             Err(x) => return self.note(format!("reserve: {x}")),
         };
+        if self.scan_ok {
+            self.refresh_paid_seen(&view);
+        }
         if let Err(x) = self.deposits(&view) {
             self.note(format!("deposits: {x}"));
         }
@@ -1253,12 +1284,19 @@ impl Bridge {
         if self.payment_in_flight(&pending)? {
             return Ok(());
         }
-        let paid = s.state.lock().unwrap().paid.clone();
+        // Redemptions this coordinator paid, as far as Bitcoin still knows the transaction: one
+        // dropped from the mempool is built again (around the same anchor, see `may_sign`).
+        let paid: BTreeSet<u64> = {
+            let st = s.state.lock().unwrap().clone();
+            st.paid.iter().filter(|(_, t)| s.btc.call("getrawtransaction", json!([t, true])).is_ok()).map(|(id, _)| *id).collect()
+        };
+        let seen = s.paid_seen.lock().unwrap().clone();
         let fed = &view.custody;
         let utxos = s.spendable_utxos(view, fed)?;
         // The oldest redemption that can be paid now: one that cannot (to be refunded, short of
-        // reserve for now, refused by the co-signers) does not hold the others back.
-        for r in redeems.iter().filter(|r| !paid.contains_key(&r.id)) {
+        // reserve for now, refused by the co-signers) does not hold the others back. One paid in
+        // a recent block waits for its settlement.
+        for r in redeems.iter().filter(|r| !paid.contains(&r.id) && !seen.contains(&r.id)) {
             if s.unpayable(fed, r)?.is_some() {
                 continue;
             }
@@ -1356,7 +1394,7 @@ impl Bridge {
         for r in redeems.iter().filter(|r| !mine.contains(&r.id)) {
             let why = match s.unpayable(&view.custody, r)? {
                 Some(why) => Some(why),
-                None if settled => match s.unpayable_from(&view.custody, &utxos, r, blocked) {
+                None if settled => match s.unpayable_from(&view.custody, &utxos, r, blocked, s.anchor(&format!("redeem:{}", r.id), &utxos)) {
                     // Only once it held for `confirmations` blocks: a Bitcoin node a block behind
                     // may not see an output the others see.
                     Some(why) => {
@@ -1368,7 +1406,11 @@ impl Bridge {
                         None
                     }
                 },
-                None => None,
+                None => {
+                    // Not settled (a payment in flight, a merge due): the clock starts again.
+                    self.unpayable_since.remove(&r.id);
+                    None
+                }
             };
             if let Some(why) = why {
                 // A payment this bridge signed (or broadcast) before the reserve's multisig or
@@ -1703,7 +1745,15 @@ impl Bridge {
                 let tx = Txid::from_str(t).ok().and_then(|t| s.btc.transaction(t).ok());
                 tx.is_some_and(|tx| s.reserve_inputs(&tx, &[&view.custody]).is_ok())
             })
-            || self.recently_spent(&view.custody.reserve_script_pubkey().map_err(e)?, s.cfg.confirmations + 1);
+            || self.recently_spent(&view.custody.reserve_script_pubkey().map_err(e)?, s.cfg.confirmations + 1)
+            // A sweep of a multisig the reserve left, mined or not, pays the custody: its source
+            // may fall off the retired list if the custody changes hands now, before the sweep
+            // can be attested.
+            || {
+                let pending: BTreeSet<u64> = s.redeems()?.iter().map(|r| r.id).collect();
+                self.payment_in_flight(&pending)?
+                    || view.retired.iter().any(|old| old.reserve_script_pubkey().is_ok_and(|sc| self.recently_spent(&sc, s.cfg.confirmations + 1)))
+            };
         // Dust not worth its fee does not count: moving it would cost more than it brings.
         if !moving && !attested_by_me.contains(&zero) && s.nothing_to_move(view, next)? {
             match s.submit(ix::attest_rotation([0; 32], 0, target, &s.validator.pubkey())) {

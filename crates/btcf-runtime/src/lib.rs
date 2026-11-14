@@ -607,6 +607,9 @@ impl Runtime {
         if self.moving_to.is_none() {
             let next = self.active_custody();
             if next != self.custody && !next.keys.is_empty() {
+                // A multisig the reserve left and goes back to is a target, not a retired one:
+                // the two lists never overlap (a bridge would sweep it into itself).
+                self.retired.retain(|r| *r != next);
                 self.moving_to = Some(next);
             }
         }
@@ -1037,7 +1040,8 @@ impl Runtime {
             && distinct_x(&rt.custody.keys)
             && rt.retired.iter().chain(&rt.moving_to).all(|r| distinct_x(&r.keys))
             && rt.retired.len() <= RETIRED_KEPT
-            && !rt.retired.contains(&rt.custody);
+            && !rt.retired.contains(&rt.custody)
+            && !rt.moving_to.as_ref().is_some_and(|t| rt.retired.contains(t));
         if !keys_ok || rt.accounts.values().any(|a| *a == Account::default()) {
             return Err(SnapshotError::Inconsistent);
         }
@@ -1391,12 +1395,16 @@ impl Runtime {
             return Err(btcf_chain::Error::UnknownValidator.into());
         }
         let set = self.attestations.entry(key).or_default();
-        if !set.insert(validator) {
-            return Err(btcf_chain::Error::DuplicateAttester.into());
-        }
+        let fresh = set.insert(validator);
         let by: Vec<Pubkey> = set.iter().filter(|v| active.contains_key(v)).copied().collect();
         let quorum = btcf_core::quorum::threshold(active.len()).map_err(|e| TxError::Bank(format!("{e:?}")))?;
-        Ok((by.len() >= quorum).then_some(by))
+        // The quorum can fall below the attesters already recorded (a validator left): one of
+        // them attesting again then completes the entry, which nobody else could.
+        match (by.len() >= quorum, fresh) {
+            (true, _) => Ok(Some(by)),
+            (false, true) => Ok(None),
+            (false, false) => Err(btcf_chain::Error::DuplicateAttester.into()),
+        }
     }
 
     fn forget_deposit(&mut self, txid: &[u8; 32], vout: u32) {
