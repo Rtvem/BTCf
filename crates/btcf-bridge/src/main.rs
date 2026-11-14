@@ -1,7 +1,7 @@
 //! `btcf-bridge`: Bitcoin keys of a local federation and the per-validator bridge daemon.
 //!
 //! ```text
-//! btcf-bridge init --dir .localnet [--network regtest] [--confirmations 2] [--min-deposit 10000] [--withdrawal-fee 1000] [--start-height N]
+//! btcf-bridge init --dir .localnet [--network regtest] [--confirmations 2] [--min-deposit 10000] [--withdrawal-fee 1000] [--fee-rate 2] [--max-reserve-utxos N] [--start-height N]
 //! btcf-bridge run --dir .localnet/v0 --config .localnet/bridge.json --node http://127.0.0.1:8899 [--node URL]... \
 //!     --bitcoind http://127.0.0.1:18443 --rpcuser USER --rpcpassword PASS \
 //!     --listen 127.0.0.1:9200 [--peer http://127.0.0.1:9201]... [--poll-ms 1000]
@@ -52,11 +52,10 @@ fn main() -> ExitCode {
                 args.num("--withdrawal-fee", 1_000)?,
             )?;
             // On Signet the bridges need not read the chain from its genesis.
-            let start = args.num("--start-height", 0)?;
-            if start > 0 {
-                cfg.start_height = start;
-                std::fs::write(dir.join("bridge.json"), serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
-            }
+            cfg.start_height = args.num("--start-height", 0)?;
+            cfg.fee_rate_sat_vb = args.num("--fee-rate", cfg.fee_rate_sat_vb)?;
+            cfg.max_reserve_utxos = args.num("--max-reserve-utxos", 0)?;
+            std::fs::write(dir.join("bridge.json"), serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
             println!("federation {}-of-{} on {}: reserve {} (keys recorded in genesis.json)", cfg.threshold, cfg.bitcoin_keys.len(), cfg.network, cfg.reserve_address()?);
             Ok(())
         })(),

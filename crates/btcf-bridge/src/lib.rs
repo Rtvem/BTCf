@@ -17,9 +17,12 @@
 //!    multisig): if the active validators changed, moves the whole reserve to their multisig in
 //!    one Bitcoin transaction signed by the current one; otherwise builds the withdrawal PSBT of
 //!    the oldest pending redemption. Either way it asks the other bridges to co-sign, finalizes
-//!    and broadcasts once the threshold is met;
-//! 5. attests a redemption payment (`AttestSettle`) or the reserve move (`AttestRotation`) only
-//!    after checking on its own Bitcoin node that the transaction is confirmed and does exactly that.
+//!    and broadcasts once the threshold is met. Before either, while the multisig holds more
+//!    outputs than one standard transaction can spend (or `max_reserve_utxos`), it first merges
+//!    that many of the smallest into one output of the same multisig;
+//! 5. attests a redemption payment (`AttestSettle`), the reserve move (`AttestRotation`) or a
+//!    merge (`AttestConsolidation`) only after checking on its own Bitcoin node that the
+//!    transaction is confirmed and does exactly that, with the fee its weight calls for.
 //!
 //! A co-signer rebuilds the transaction from the chain and its own view of the reserve UTXOs and
 //! signs only an identical PSBT (`withdrawal::sign_partial`), at most one per redemption or move.
@@ -80,8 +83,29 @@ pub struct State {
     /// Reserve moves this bridge (as coordinator) broadcast.
     #[serde(default)]
     pub rotated: BTreeMap<String, String>,
+    /// Merges of reserve outputs this bridge (as coordinator) broadcast, until the chain records them.
+    #[serde(default)]
+    pub consolidations: BTreeMap<String, String>,
     /// Last comparison of the Bitcoin reserve with the chain's books.
     pub reserve: Option<ReserveCheck>,
+}
+
+impl State {
+    /// Drops paid/version entries for redemptions no longer pending on chain.
+    fn prune_redeems(&mut self, pending: &BTreeSet<u64>) -> bool {
+        let before = (self.paid.len(), self.versions.len());
+        self.paid.retain(|id, _| pending.contains(id));
+        self.versions.retain(|k, _| k.strip_prefix("redeem:").and_then(|s| s.parse::<u64>().ok()).is_none_or(|id| pending.contains(&id)));
+        (self.paid.len(), self.versions.len()) != before
+    }
+
+    /// Drops rotated/version entries once the chain no longer targets those custody hashes.
+    fn prune_rotations(&mut self, active_target: Option<&str>) -> bool {
+        let before = (self.rotated.len(), self.versions.len());
+        self.rotated.retain(|h, _| active_target == Some(h.as_str()));
+        self.versions.retain(|k, _| k.strip_prefix("rotation:").is_none_or(|h| active_target == Some(h)));
+        (self.rotated.len(), self.versions.len()) != before
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +199,8 @@ pub struct Bridge {
     watcher: Option<DepositWatcher>,
     /// Deposits the chain has credited.
     credited: BTreeSet<OutPoint>,
+    /// Outputs paying the reserve that are not mints (change, merges, moves): reported once.
+    ignored: BTreeSet<OutPoint>,
     steps: u64,
     /// What the last reserve check saw (Bitcoin height, booked reserve, move target): a UTXO-set
     /// scan is only redone when one of them changed, or every `RESCAN_EVERY` steps.
@@ -258,14 +284,10 @@ impl Shared {
         View::parse(&self.own_node().call("btcf_getReserve", json!([]))?)
     }
 
-    pub fn recipients(&self) -> BTreeSet<Pubkey> {
-        let mut all = BTreeSet::new();
-        for n in &self.nodes {
-            if let Ok(Value::Array(list)) = n.call("btcf_getDepositRecipients", json!([])) {
-                all.extend(list.iter().filter_map(|v| v.as_str()).filter_map(|s| Pubkey::from_str(s).ok()));
-            }
-        }
-        all
+    /// Has the chain already recorded Bitcoin transaction `txid` (settlement, move or merge)?
+    fn btc_tx_used(&self, txid: &Txid) -> Result<bool> {
+        let v = self.own_node().call("btcf_getBitcoinTxStatus", json!([txid.to_string()]))?;
+        v["used"].as_bool().ok_or_else(|| "btcf_getBitcoinTxStatus: used expected".into())
     }
 
     pub fn redeems(&self) -> Result<Vec<Redeem>> {
@@ -287,36 +309,89 @@ impl Shared {
         Withdrawal {
             payout_sats: r.payout_sats,
             fee_sats: self.cfg.withdrawal_fee_sats,
-            max_fee_sats: self.cfg.withdrawal_fee_sats,
+            max_fee_sats: r.payout_sats,
+            fee_rate: self.cfg.fee_rate_sat_vb,
             destination: r.script.clone(),
         }
     }
 
-    /// The move of every UTXO of the current multisig to the reserve address of `target`: one
-    /// output, the whole reserve minus the Bitcoin fee.
+    /// The move of `utxos` to the reserve address of `target`: one output, their total minus
+    /// the Bitcoin fee. Used for the reserve move and for merges (`target` = the current multisig).
     fn sweep(&self, utxos: &[ReserveUtxo], target: &Federation) -> Result<Withdrawal> {
         let total: u64 = utxos.iter().map(|u| u.txout.value.to_sat()).sum();
         Ok(Withdrawal {
             payout_sats: total,
             fee_sats: self.cfg.withdrawal_fee_sats,
-            max_fee_sats: self.cfg.withdrawal_fee_sats,
+            max_fee_sats: total,
+            fee_rate: self.cfg.fee_rate_sat_vb,
             destination: target.reserve_script_pubkey().map_err(e)?,
         })
     }
 
-    /// Scripts (P2TR outputs) of federation `fed` with the recipient each one commits to.
-    fn scripts(&self, fed: &Federation, recipients: &BTreeSet<Pubkey>) -> Result<BTreeMap<ScriptBuf, [u8; 32]>> {
-        let mut m = BTreeMap::new();
-        m.insert(fed.reserve_script_pubkey().map_err(e)?, [0u8; 32]);
-        for r in recipients {
-            m.insert(fed.script_pubkey(r.to_bytes()).map_err(e)?, r.to_bytes());
-        }
-        Ok(m)
+    /// The miners' fee a reserve transaction of `fed` with `inputs` inputs and `outputs` pays.
+    fn fee(&self, fed: &Federation, inputs: usize, outputs: &[btcf_bitcoin::bitcoin::TxOut]) -> Result<u64> {
+        let weight = withdrawal::spend_weight(fed, inputs, outputs).map_err(e)?;
+        Ok(withdrawal::fee_for(weight, self.cfg.withdrawal_fee_sats, self.cfg.fee_rate_sat_vb))
     }
 
-    /// The UTXOs of multisig `fed` as this bridge's Bitcoin node sees them (confirmed only).
+    /// Why redemption `r` can never be paid by multisig `fed`, if so: a destination the bridges
+    /// do not pay, or an amount that does not cover the fee of its smallest payment (one input,
+    /// change) plus a non-dust output. Every bridge reaches the same answer from the chain alone.
+    pub fn unpayable(&self, fed: &Federation, r: &Redeem) -> Result<Option<String>> {
+        if !btcf_runtime::standard_destination(r.script.as_bytes()) {
+            return Ok(Some("unsupported destination".into()));
+        }
+        let out = |script: ScriptBuf| btcf_bitcoin::bitcoin::TxOut { value: btcf_bitcoin::bitcoin::Amount::ZERO, script_pubkey: script };
+        let fee = self.fee(fed, 1, &[out(r.script.clone()), out(fed.reserve_script_pubkey().map_err(e)?)])?;
+        if r.payout_sats < fee.saturating_add(r.script.minimal_non_dust().to_sat()) {
+            return Ok(Some(format!("{} sats do not cover the {fee} sats fee", r.payout_sats)));
+        }
+        Ok(None)
+    }
+
+    /// The most outputs multisig `fed` may hold: what one standard payment (two outputs) can
+    /// spend, or less if configured. Above it the bridges merge, so that any payment and the
+    /// reserve move stay possible.
+    pub fn utxo_cap(&self, fed: &Federation) -> Result<usize> {
+        let auto = withdrawal::max_inputs(fed, 2).map_err(e)?;
+        let cap = match self.cfg.max_reserve_utxos {
+            0 => auto,
+            c => auto.min(c as usize),
+        };
+        Ok(cap.max(2))
+    }
+
+    /// The outputs of `fed` worth spending: each at least the fee its input adds. Anyone can
+    /// send dust to the reserve address; spending it would cost the reserve more than it brings.
+    pub fn spendable(&self, fed: &Federation, utxos: Vec<ReserveUtxo>) -> Result<Vec<ReserveUtxo>> {
+        let none: [btcf_bitcoin::bitcoin::TxOut; 0] = [];
+        let one = withdrawal::spend_weight(fed, 1, &none).map_err(e)? - withdrawal::spend_weight(fed, 0, &none).map_err(e)?;
+        let input_fee = self.cfg.fee_rate_sat_vb.saturating_mul(one.div_ceil(4));
+        Ok(utxos.into_iter().filter(|u| u.txout.value.to_sat() > input_fee).collect())
+    }
+
+    /// The spendable outputs of `fed` (see [`Shared::spendable`]).
+    pub fn spendable_utxos(&self, fed: &Federation) -> Result<Vec<ReserveUtxo>> {
+        let (_, utxos) = self.reserve_utxos(fed)?;
+        self.spendable(fed, utxos)
+    }
+
+    /// The merge due for `utxos` of `fed`, if they are over the cap: the `cap` smallest.
+    fn consolidation_set(&self, fed: &Federation, utxos: &[ReserveUtxo]) -> Result<Option<Vec<ReserveUtxo>>> {
+        let cap = self.utxo_cap(fed)?;
+        if utxos.len() <= cap {
+            return Ok(None);
+        }
+        let mut ordered = utxos.to_vec();
+        ordered.sort_by_key(|u| (u.txout.value, u.outpoint));
+        ordered.truncate(cap);
+        Ok(Some(ordered))
+    }
+
+    /// The UTXOs of multisig `fed`'s reserve address as this bridge's Bitcoin node sees them
+    /// (confirmed only). Mints pay that address; per-recipient addresses are not used.
     pub fn reserve_utxos(&self, fed: &Federation) -> Result<(u64, Vec<ReserveUtxo>)> {
-        let scripts = self.scripts(fed, &self.recipients())?;
+        let scripts = BTreeMap::from([(fed.reserve_script_pubkey().map_err(e)?, [0u8; 32])]);
         let list: Vec<ScriptBuf> = scripts.keys().cloned().collect();
         // One UTXO-set scan at a time per Bitcoin node: retry while another one runs.
         let mut tries = 0;
@@ -400,8 +475,11 @@ impl Shared {
             return Err("the reserve is moving to the new validators' multisig: withdrawals wait".into());
         }
         let r = self.redeems()?.into_iter().find(|r| r.id == id).ok_or("unknown or already settled redemption")?;
+        if let Some(why) = self.unpayable(&view.custody, &r)? {
+            return Err(format!("redemption {id} is to be refunded: {why}"));
+        }
         let mut p = unb64(psbt)?;
-        let (_, utxos) = self.reserve_utxos(&view.custody)?;
+        let utxos = self.spendable_utxos(&view.custody)?;
         let w = self.withdrawal(&r);
         withdrawal::verify_withdrawal_psbt(&p, &view.custody, &utxos, &w).map_err(e)?;
         self.may_sign(&format!("redeem:{id}"), &p.unsigned_tx)?;
@@ -418,11 +496,37 @@ impl Shared {
             _ => return Err("no reserve move towards this multisig is due".into()),
         };
         let mut p = unb64(psbt)?;
-        let (_, utxos) = self.reserve_utxos(&view.custody)?;
+        let utxos = self.spendable_utxos(&view.custody)?;
         let w = self.sweep(&utxos, &next)?;
         withdrawal::verify_withdrawal_psbt(&p, &view.custody, &utxos, &w).map_err(e)?;
         self.may_sign(&format!("rotation:{target}"), &p.unsigned_tx)?;
         withdrawal::sign_partial(&mut p, &view.custody, &utxos, &w, &self.bitcoin_key).map_err(e)?;
+        Ok(b64(&p))
+    }
+
+    /// Co-signs a merge of the current multisig's outputs if one is due in this bridge's view:
+    /// exactly `cap` of its confirmed outputs into one output of the same multisig. Any choice
+    /// of outputs is accepted (the coordinator may see a deposit this bridge does not yet), but
+    /// only while the multisig is over the cap, so that merges cannot drain the reserve in fees.
+    pub fn cosign_consolidation(&self, psbt: &str) -> Result<String> {
+        let view = self.view()?;
+        let fed = &view.custody;
+        let utxos = self.spendable_utxos(fed)?;
+        let cap = self.utxo_cap(fed)?;
+        if utxos.len() <= cap {
+            return Err(format!("{} reserve outputs, not over {cap}: no merge is due", utxos.len()));
+        }
+        let mut p = unb64(psbt)?;
+        let wanted: BTreeSet<OutPoint> = p.unsigned_tx.input.iter().map(|i| i.previous_output).collect();
+        let set: Vec<ReserveUtxo> = utxos.into_iter().filter(|u| wanted.contains(&u.outpoint)).collect();
+        if set.len() != cap || wanted.len() != cap {
+            return Err(format!("a merge spends exactly {cap} known reserve outputs"));
+        }
+        let w = self.sweep(&set, fed)?;
+        withdrawal::verify_withdrawal_psbt(&p, fed, &set, &w).map_err(e)?;
+        let first = wanted.iter().next().map(OutPoint::to_string).unwrap_or_default();
+        self.may_sign(&format!("consolidation:{first}"), &p.unsigned_tx)?;
+        withdrawal::sign_partial(&mut p, fed, &set, &w, &self.bitcoin_key).map_err(e)?;
         Ok(b64(&p))
     }
 
@@ -431,74 +535,119 @@ impl Shared {
         Ok(info["confirmations"].as_u64().unwrap_or(0))
     }
 
-    /// The input of `tx` spends a script of one of `feds`.
-    fn spends_from(input: &btcf_bitcoin::bitcoin::TxIn, feds: &[&Federation]) -> Result<()> {
-        // A script-path spend reveals the leaf; a federation leaf starts with a 32-byte push of
-        // the recipient. The leaf alone identifies the federation: its keys are in it.
+    /// `input`, spending `prev`, is a spend of a federation output of one of `feds`: the output
+    /// is that federation's P2TR script, and the witness reveals its leaf with its control block.
+    fn spends_from(input: &btcf_bitcoin::bitcoin::TxIn, prev: &btcf_bitcoin::bitcoin::TxOut, feds: &[&Federation]) -> Result<()> {
+        // A federation leaf starts with a 32-byte push of the recipient.
         let leaf = input.witness.taproot_leaf_script().ok_or("input not a script-path spend")?;
-        if leaf.version != btcf_bitcoin::bitcoin::taproot::LeafVersion::TapScript {
+        let control = input.witness.taproot_control_block().ok_or("input not a script-path spend")?;
+        let bytes = leaf.script.as_bytes();
+        if leaf.version != btcf_bitcoin::bitcoin::taproot::LeafVersion::TapScript || bytes.len() < 33 || bytes[0] != 32 {
             return Err("input not from a federation script".into());
         }
-        let leaf = leaf.script.as_bytes();
-        if leaf.len() < 33 || leaf[0] != 32 {
-            return Err("input not from a federation script".into());
-        }
-        let recipient: [u8; 32] = leaf[1..33].try_into().unwrap();
+        let recipient: [u8; 32] = bytes[1..33].try_into().unwrap();
         for fed in feds {
-            if fed.leaf(recipient).map_err(e)?.as_bytes() == leaf {
+            if fed.leaf(recipient).map_err(e)?.as_bytes() == bytes
+                && prev.script_pubkey == fed.script_pubkey(recipient).map_err(e)?
+                && control == fed.control_block(recipient).map_err(e)?.serialize().as_slice()
+            {
                 return Ok(());
             }
         }
         Err("input not from a federation script".into())
     }
 
-    /// Checks on Bitcoin that `txid` pays redemption `r` from the reserve with enough confirmations.
-    pub fn verify_payment(&self, view: &View, r: &Redeem, txid: &Txid) -> Result<()> {
+    /// Every input of `tx` spends a federation output of one of `feds`. Returns their total.
+    fn reserve_inputs(&self, tx: &BtcTransaction, feds: &[&Federation]) -> Result<u64> {
+        let mut spent = 0u64;
+        for input in &tx.input {
+            let prev = self.btc.transaction(input.previous_output.txid).map_err(e)?;
+            let txout = prev.output.get(input.previous_output.vout as usize).ok_or("missing previous output")?;
+            Self::spends_from(input, txout, feds)?;
+            spent = spent.checked_add(txout.value.to_sat()).ok_or("overflow")?;
+        }
+        Ok(spent)
+    }
+
+    /// Confirmed with enough confirmations, and not yet recorded by the chain for anything.
+    fn fresh_and_confirmed(&self, txid: &Txid) -> Result<BtcTransaction> {
+        if self.btc_tx_used(txid)? {
+            return Err(ALREADY_USED.into());
+        }
         let conf = self.confirmations(txid)?;
         if conf < self.cfg.confirmations {
             return Err(format!("{conf} confirmations"));
         }
-        let tx = self.btc.transaction(*txid).map_err(e)?;
-        let min = r.payout_sats.saturating_sub(self.cfg.withdrawal_fee_sats);
-        if !tx.output.iter().any(|o| o.script_pubkey == r.script && o.value.to_sat() >= min) {
+        self.btc.transaction(*txid).map_err(e)
+    }
+
+    /// Checks on Bitcoin that `txid` pays redemption `r` from the reserve with enough confirmations.
+    pub fn verify_payment(&self, view: &View, r: &Redeem, txid: &Txid) -> Result<()> {
+        let tx = self.fresh_and_confirmed(txid)?;
+        let fee = withdrawal::fee_for(tx.weight().to_wu(), self.cfg.withdrawal_fee_sats, self.cfg.fee_rate_sat_vb);
+        let min = r.payout_sats.saturating_sub(fee);
+        // The payout is the first output (`build_withdrawal_psbt`).
+        if !tx.output.first().is_some_and(|o| o.script_pubkey == r.script && o.value.to_sat() >= min) {
             return Err("does not pay the redemption script".into());
         }
         // Paid by the current multisig, or by the previous one just before the reserve moved.
         let feds: Vec<&Federation> = std::iter::once(&view.custody).chain(&view.retired).collect();
-        for input in &tx.input {
-            Self::spends_from(input, &feds)?;
-        }
+        self.reserve_inputs(&tx, &feds)?;
         Ok(())
     }
 
-    /// Checks on Bitcoin that `txid` moves reserve UTXOs of the current multisig, and nothing else,
+    /// Checks on Bitcoin that `txid` moves the reserve of the current multisig, and nothing else,
     /// into one output paying `target`'s reserve, with enough confirmations. Returns the miners' fee.
     pub fn verify_rotation(&self, view: &View, target: &Federation, txid: &Txid) -> Result<u64> {
-        let conf = self.confirmations(txid)?;
-        if conf < self.cfg.confirmations {
-            return Err(format!("{conf} confirmations"));
-        }
-        let tx: BtcTransaction = self.btc.transaction(*txid).map_err(e)?;
+        let tx = self.fresh_and_confirmed(txid)?;
         let to = target.reserve_script_pubkey().map_err(e)?;
         let [out] = &tx.output[..] else { return Err("a reserve move has exactly one output".into()) };
         if out.script_pubkey != to {
             return Err("does not pay the new multisig".into());
         }
-        let mut spent = 0u64;
-        for input in &tx.input {
-            Self::spends_from(input, &[&view.custody])?;
-            let prev = self.btc.transaction(input.previous_output.txid).map_err(e)?;
-            let txout = prev.output.get(input.previous_output.vout as usize).ok_or("missing previous output")?;
-            spent = spent.checked_add(txout.value.to_sat()).ok_or("overflow")?;
+        let spent = self.reserve_inputs(&tx, &[&view.custody])?;
+        // The whole reserve, not a part of it (a redemption paid to the new multisig's address
+        // has the same shape): what stays behind is only dust not worth its fee. Mints made to
+        // the new address during the move are already there.
+        let (_, left) = self.reserve_utxos(&view.custody)?;
+        let dust: u64 = left.iter().map(|u| u.txout.value.to_sat()).sum();
+        let (_, there) = self.reserve_utxos(target)?;
+        let minted: u64 = there.iter().map(|u| u.txout.value.to_sat()).sum::<u64>().saturating_sub(out.value.to_sat());
+        if !self.spendable(&view.custody, left)?.is_empty() || spent.saturating_add(dust).saturating_add(minted) < view.reserve_total {
+            return Err(format!("moves {spent} sats of a {} sats reserve", view.reserve_total));
         }
         let fee = spent.checked_sub(out.value.to_sat()).ok_or("creates money")?;
-        if fee != self.cfg.withdrawal_fee_sats {
-            return Err(format!("fee {fee} sats, expected {}", self.cfg.withdrawal_fee_sats));
+        let expected = self.fee(&view.custody, tx.input.len(), &tx.output)?;
+        if fee != expected {
+            return Err(format!("fee {fee} sats, expected {expected}"));
+        }
+        Ok(fee)
+    }
+
+    /// Checks on Bitcoin that `txid` merges outputs of the current multisig, and nothing else,
+    /// into one output of the same multisig, not yet accounted for, with enough confirmations.
+    /// Returns the miners' fee.
+    pub fn verify_consolidation(&self, view: &View, txid: &Txid) -> Result<u64> {
+        let tx = self.fresh_and_confirmed(txid)?;
+        let [out] = &tx.output[..] else { return Err("a merge has exactly one output".into()) };
+        if out.script_pubkey != view.custody.reserve_script_pubkey().map_err(e)? {
+            return Err("does not pay the current multisig".into());
+        }
+        if tx.input.len() < 2 {
+            return Err("a merge spends at least two outputs".into());
+        }
+        let spent = self.reserve_inputs(&tx, &[&view.custody])?;
+        let fee = spent.checked_sub(out.value.to_sat()).ok_or("creates money")?;
+        let expected = self.fee(&view.custody, tx.input.len(), &tx.output)?;
+        if fee != expected {
+            return Err(format!("fee {fee} sats, expected {expected}"));
         }
         Ok(fee)
     }
 }
 
+/// A Bitcoin transaction the chain already recorded: never attested again.
+const ALREADY_USED: &str = "already recorded on chain";
 impl Bridge {
     /// `dir`: this validator's directory (`identity.json`, `bitcoin.key`; bridge state goes in
     /// `dir/bridge/`). `nodes[0]` is the validator's own node. `peers`: the other bridges.
@@ -519,6 +668,7 @@ impl Bridge {
             watched: BTreeMap::new(),
             watcher: None,
             credited: BTreeSet::new(),
+            ignored: BTreeSet::new(),
             steps: 0,
             reserve_seen: None,
             last_check: None,
@@ -546,7 +696,12 @@ impl Bridge {
             self.note(format!("deposits: {x}"));
         }
         if view.coordinator() == Some(self.shared.validator.pubkey()) {
-            let r = if view.target.is_some() { self.rotate(&view) } else { self.coordinate(&view) };
+            let r = match self.consolidate(&view) {
+                Ok(true) => Ok(()),
+                Ok(false) if view.target.is_some() => self.rotate(&view),
+                Ok(false) => self.coordinate(&view),
+                Err(x) => Err(x),
+            };
             if let Err(x) = r {
                 self.note(format!("coordinator: {x}"));
             }
@@ -556,6 +711,12 @@ impl Bridge {
         }
         if let Err(x) = self.rotations(&view) {
             self.note(format!("rotation: {x}"));
+        }
+        if let Err(x) = self.consolidations(&view) {
+            self.note(format!("merge: {x}"));
+        }
+        if let Err(x) = self.refunds(&view) {
+            self.note(format!("refunds: {x}"));
         }
         self.steps += 1;
         let seen = self.shared.btc.height().ok().map(|h| (h, view.reserve_total, view.target.as_ref().map(|(_, hash)| hash.clone())));
@@ -589,11 +750,13 @@ impl Bridge {
             }
         } else if age >= btcf_chain::VOTE_AFTER && mine.is_some_and(|v| v["signingKey"].is_null()) && !self.declared {
             // A year of probation is over: give the Bitcoin key (refused below 95 % of 20 checks).
-            self.declared = true;
             let key = bitcoin_public(&s.bitcoin_key).to_bytes();
             let key: [u8; 33] = key.try_into().map_err(|_| "compressed Bitcoin key expected")?;
             match s.submit(ix::declare_signer(&me, key)) {
-                Ok(sig) => self.note(format!("gave the Bitcoin key for the reserve multisig: {sig}")),
+                Ok(sig) => {
+                    self.declared = true;
+                    self.note(format!("gave the Bitcoin key for the reserve multisig: {sig}"));
+                }
                 Err(x) => self.note(format!("Bitcoin key refused: {x}")),
             }
         }
@@ -634,7 +797,7 @@ impl Bridge {
         let me = s.validator.pubkey().to_string();
         let active = view.signers.iter().any(|(v, _)| *v == s.validator.pubkey());
         for d in confirmed {
-            if self.credited.contains(&d.outpoint) || !active {
+            if self.credited.contains(&d.outpoint) || self.ignored.contains(&d.outpoint) || !active {
                 continue;
             }
             let st = s.own_node().call("btcf_getDepositStatus", json!([d.outpoint.txid.to_string(), d.outpoint.vout]))?;
@@ -657,6 +820,7 @@ impl Bridge {
             let mint = paid.filter(|p| reserves.contains(p)).and_then(|p| btcf_bitcoin::parse_mint_message(&tx, &p));
             let matches = mint.is_some_and(|m| m.vout == d.outpoint.vout && m.sats == d.sats && m.recipient == d.recipient);
             if !matches {
+                self.ignored.insert(d.outpoint);
                 self.note(format!("ignore {}: the transaction is not collateral plus the existing account", d.outpoint));
                 continue;
             }
@@ -676,6 +840,7 @@ impl Bridge {
         let st = s.state.lock().unwrap().clone();
         let mut txids: Vec<&String> = st.paid.iter().filter(|(id, _)| pending.contains(id)).map(|(_, t)| t).collect();
         txids.extend(st.rotated.values());
+        txids.extend(st.consolidations.values());
         for txid in txids {
             let info = s.btc.call("getrawtransaction", json!([txid, true])).map_err(e)?;
             // Unknown to the node (replaced, never relayed): nothing in flight.
@@ -695,14 +860,17 @@ impl Bridge {
             let mut q = params.clone();
             q["psbt"] = json!(b64(&parts[0]));
             match p.call(method, q) {
+                // A part that is not the same transaction with valid signatures is dropped, so
+                // that one faulty bridge cannot block the payment.
                 Ok(v) => match v.as_str().map(unb64) {
-                    Some(Ok(part)) => parts.push(part),
+                    Some(Ok(part)) if withdrawal::verify_withdrawal_psbt(&part, fed, utxos, w).is_ok() => parts.push(part),
                     _ => self.note("peer returned an invalid PSBT".into()),
                 },
                 Err(x) => self.note(format!("peer refused to co-sign ({method}): {x}")),
             }
         }
-        let signed = parts.iter().filter(|p| p.inputs.first().is_some_and(|i| !i.tap_script_sigs.is_empty())).count();
+        let signers: BTreeSet<_> = parts.iter().filter_map(|p| p.inputs.first()).flat_map(|i| i.tap_script_sigs.keys().map(|(k, _)| *k)).collect();
+        let signed = signers.len();
         if signed < fed.threshold as usize {
             return Err(format!("{signed} of {} signatures", fed.threshold));
         }
@@ -720,11 +888,26 @@ impl Bridge {
             return Ok(());
         }
         let paid = s.state.lock().unwrap().paid.clone();
-        let Some(r) = redeems.iter().find(|r| !paid.contains_key(&r.id)) else { return Ok(()) };
         let fed = &view.custody;
-        let (_, utxos) = s.reserve_utxos(fed)?;
-        let w = s.withdrawal(r);
-        let mut psbt = withdrawal::build_withdrawal_psbt(fed, &utxos, &w).map_err(e)?;
+        let utxos = s.spendable_utxos(fed)?;
+        // The oldest redemption that can be paid now: one that cannot (to be refunded, or
+        // short of reserve for now) does not hold the others back.
+        let mut next = None;
+        for r in redeems.iter().filter(|r| !paid.contains_key(&r.id)) {
+            if s.unpayable(fed, r)?.is_some() {
+                continue;
+            }
+            let w = s.withdrawal(r);
+            match withdrawal::build_withdrawal_psbt(fed, &utxos, &w) {
+                Ok(p) => {
+                    next = Some((r, w, p));
+                    break;
+                }
+                Err(x) => self.note(format!("redemption {} cannot be paid now: {x}", r.id)),
+            }
+        }
+        let Some((r, w, mut psbt)) = next else { return Ok(()) };
+        let fee = w.payout_sats - psbt.unsigned_tx.output[0].value.to_sat();
         s.may_sign(&format!("redeem:{}", r.id), &psbt.unsigned_tx)?;
         // A coordinator outside the multisig (all holders gone) only gathers.
         if fed.keys.contains(&bitcoin_public(&s.bitcoin_key)) {
@@ -737,7 +920,115 @@ impl Bridge {
         st.paid.insert(r.id, sent.to_string());
         s.save(&st);
         drop(st);
-        self.note(format!("redemption {} paid by bitcoin tx {sent} ({} sats, fee {})", r.id, w.payout_sats - w.fee_sats, w.fee_sats));
+        self.note(format!("redemption {} paid by bitcoin tx {sent} ({} sats, fee {fee})", r.id, w.payout_sats - fee));
+        Ok(())
+    }
+
+    /// Attests the refund of every redemption that can never be paid (see `Shared::unpayable`).
+    fn refunds(&mut self, view: &View) -> Result<()> {
+        let s = self.shared.clone();
+        if !view.signers.iter().any(|(v, _)| *v == s.validator.pubkey()) {
+            return Ok(());
+        }
+        let redeems = s.redeems()?;
+        if redeems.is_empty() {
+            return Ok(());
+        }
+        let me = s.validator.pubkey().to_string();
+        let att = s.own_node().call("btcf_getAttestations", json!([]))?;
+        let mine: BTreeSet<u64> = att
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["kind"] == "refund" && a["attesters"].as_array().into_iter().flatten().any(|k| k.as_str() == Some(me.as_str())))
+            .filter_map(|a| a["id"].as_u64())
+            .collect();
+        for r in redeems.iter().filter(|r| !mine.contains(&r.id)) {
+            if let Some(why) = s.unpayable(&view.custody, r)? {
+                match s.submit(ix::attest_refund(r.id, &s.validator.pubkey())) {
+                    Ok(sig) => self.note(format!("redemption {} cannot be paid ({why}): attested its refund: {sig}", r.id)),
+                    Err(x) => self.note(format!("refund attestation refused: {x}")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges the current multisig's outputs while it holds more than one standard transaction
+    /// can spend. True while a merge is due or in flight: nothing else is built meanwhile.
+    fn consolidate(&mut self, view: &View) -> Result<bool> {
+        let s = self.shared.clone();
+        let fed = &view.custody;
+        let utxos = s.spendable_utxos(fed)?;
+        let Some(set) = s.consolidation_set(fed, &utxos)? else { return Ok(false) };
+        let pending: BTreeSet<u64> = s.redeems()?.iter().map(|r| r.id).collect();
+        if self.payment_in_flight(&pending)? {
+            return Ok(true);
+        }
+        let w = s.sweep(&set, fed)?;
+        let mut psbt = withdrawal::build_withdrawal_psbt(fed, &set, &w).map_err(e)?;
+        let first = set.iter().map(|u| u.outpoint).min().map(|o| o.to_string()).unwrap_or_default();
+        let key = format!("consolidation:{first}");
+        s.may_sign(&key, &psbt.unsigned_tx)?;
+        if fed.keys.contains(&bitcoin_public(&s.bitcoin_key)) {
+            withdrawal::sign_partial(&mut psbt, fed, &set, &w, &s.bitcoin_key).map_err(e)?;
+        }
+        let fee = s.fee(fed, set.len(), &psbt.unsigned_tx.output)?;
+        let sent = self
+            .gather("bridge_consolidate", json!({}), psbt, fed, &set, &w)
+            .map_err(|x| format!("merge of {} reserve outputs: {x}", set.len()))?;
+        let mut st = s.state.lock().unwrap();
+        st.consolidations.insert(key, sent.to_string());
+        s.save(&st);
+        drop(st);
+        self.note(format!("{} of {} reserve outputs merged by bitcoin tx {sent} (fee {fee} sats)", set.len(), utxos.len()));
+        Ok(true)
+    }
+
+    /// Attests merges of the current multisig's outputs once confirmed: the ones this bridge
+    /// broadcast and the ones another validator attested.
+    fn consolidations(&mut self, view: &View) -> Result<()> {
+        let s = self.shared.clone();
+        // Recorded on chain: no longer watched as in flight.
+        let mine: Vec<(String, String)> = s.state.lock().unwrap().consolidations.clone().into_iter().collect();
+        for (key, t) in mine {
+            if Txid::from_str(&t).ok().map(|txid| s.btc_tx_used(&txid)).transpose()?.unwrap_or(true) {
+                let mut st = s.state.lock().unwrap();
+                st.consolidations.remove(&key);
+                st.versions.remove(&key);
+                s.save(&st);
+            }
+        }
+        if !view.signers.iter().any(|(v, _)| *v == s.validator.pubkey()) {
+            return Ok(());
+        }
+        let me = s.validator.pubkey().to_string();
+        let mut candidates: BTreeSet<String> = s.state.lock().unwrap().consolidations.values().cloned().collect();
+        let mut attested_by_me = BTreeSet::new();
+        let att = s.own_node().call("btcf_getAttestations", json!([]))?;
+        for a in att.as_array().into_iter().flatten() {
+            if a["kind"] == "consolidation" {
+                let t = a["txid"].as_str().unwrap_or_default().to_owned();
+                if a["attesters"].as_array().into_iter().flatten().any(|k| k.as_str() == Some(me.as_str())) {
+                    attested_by_me.insert(t.clone());
+                }
+                candidates.insert(t);
+            }
+        }
+        for t in candidates.difference(&attested_by_me) {
+            let Ok(txid) = Txid::from_str(t) else { continue };
+            match s.verify_consolidation(view, &txid) {
+                Ok(fee) => match s.submit(ix::attest_consolidation(txid.to_byte_array(), fee, &s.validator.pubkey())) {
+                    Ok(sig) => self.note(format!("attested the merge {txid}: {sig}")),
+                    Err(x) => self.note(format!("merge attestation refused: {x}")),
+                },
+                Err(why) => {
+                    if !why.ends_with("confirmations") && why != ALREADY_USED {
+                        self.note(format!("merge {txid} not attested: {why}"));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -754,7 +1045,7 @@ impl Bridge {
             return Ok(());
         }
         let fed = &view.custody;
-        let (_, utxos) = s.reserve_utxos(fed)?;
+        let utxos = s.spendable_utxos(fed)?;
         if utxos.is_empty() {
             // Nothing on Bitcoin: each bridge attests the empty move itself (`rotations`).
             return Ok(());
@@ -783,11 +1074,15 @@ impl Bridge {
 
     fn settlements(&mut self, view: &View) -> Result<()> {
         let s = self.shared.clone();
-        if !view.signers.iter().any(|(v, _)| *v == s.validator.pubkey()) {
-            return Ok(());
-        }
         let redeems = s.redeems()?;
-        if redeems.is_empty() {
+        let pending: BTreeSet<u64> = redeems.iter().map(|r| r.id).collect();
+        {
+            let mut st = s.state.lock().unwrap();
+            if st.prune_redeems(&pending) {
+                s.save(&st);
+            }
+        }
+        if !view.signers.iter().any(|(v, _)| *v == s.validator.pubkey()) || redeems.is_empty() {
             return Ok(());
         }
         let att = s.own_node().call("btcf_getAttestations", json!([]))?;
@@ -815,7 +1110,7 @@ impl Bridge {
                         Err(x) => self.note(format!("payment attestation refused: {x}")),
                     },
                     Err(why) => {
-                        if !why.ends_with("confirmations") {
+                        if !why.ends_with("confirmations") && why != ALREADY_USED {
                             self.note(format!("payment {txid} of redemption {} not attested: {why}", r.id));
                         }
                     }
@@ -829,7 +1124,34 @@ impl Bridge {
     /// empty, that there is nothing to move).
     fn rotations(&mut self, view: &View) -> Result<()> {
         let s = self.shared.clone();
+        if view.target.is_none() {
+            let mut st = s.state.lock().unwrap();
+            if st.prune_rotations(None) {
+                s.save(&st);
+            }
+            return Ok(());
+        }
         let Some((next, hash)) = &view.target else { return Ok(()) };
+        {
+            let mut st = s.state.lock().unwrap();
+            // Keep another hash only while its tx is still unconfirmed on Bitcoin, so payment_in_flight
+            // sees it; once recorded on chain (or never broadcast), prune it.
+            let before = (st.rotated.len(), st.versions.len());
+            st.rotated.retain(|h, t| {
+                h == hash
+                    || Txid::from_str(t)
+                        .ok()
+                        .is_some_and(|id| s.btc_tx_used(&id).ok() == Some(false) && s.confirmations(&id).ok() == Some(0))
+            });
+            let remaining: BTreeSet<String> = st.rotated.keys().cloned().collect();
+            st.versions.retain(|k, _| {
+                k.strip_prefix("rotation:")
+                    .is_none_or(|h| h == hash.as_str() || remaining.contains(h))
+            });
+            if (st.rotated.len(), st.versions.len()) != before {
+                s.save(&st);
+            }
+        }
         if !view.signers.iter().any(|(v, _)| *v == s.validator.pubkey()) {
             return Ok(());
         }
@@ -866,7 +1188,7 @@ impl Bridge {
                     Err(x) => self.note(format!("reserve move attestation refused: {x}")),
                 },
                 Err(why) => {
-                    if !why.ends_with("confirmations") {
+                    if !why.ends_with("confirmations") && why != ALREADY_USED {
                         self.note(format!("reserve move {txid} not attested: {why}"));
                     }
                 }
@@ -892,7 +1214,7 @@ impl Bridge {
         Ok(())
     }
 
-    /// Serves `bridge_cosign`, `bridge_rotate` and `bridge_status` (JSON-RPC over HTTP) to the other bridges.
+    /// Serves `bridge_cosign`, `bridge_rotate`, `bridge_consolidate` and `bridge_status` (JSON-RPC over HTTP) to the other bridges.
     pub fn serve(&self, listener: TcpListener) -> Result<SocketAddr> {
         let addr = listener.local_addr().map_err(e)?;
         let server = tiny_http::Server::from_listener(listener, None).map_err(e)?;
@@ -913,6 +1235,10 @@ impl Bridge {
                         Some("bridge_rotate") => match (params["target"].as_str(), params["psbt"].as_str()) {
                             (Some(t), Some(p)) => s.cosign_rotation(t, p).map(Value::from),
                             _ => Err("expected {target, psbt}".into()),
+                        },
+                        Some("bridge_consolidate") => match params["psbt"].as_str() {
+                            Some(p) => s.cosign_consolidation(p).map(Value::from),
+                            _ => Err("expected {psbt}".into()),
                         },
                         Some("bridge_status") => {
                             let st = s.state.lock().unwrap().clone();
@@ -971,6 +1297,8 @@ pub fn init(dir: &Path, network: &str, confirmations: u64, min_deposit_sats: u64
         confirmations,
         min_deposit_sats,
         withdrawal_fee_sats,
+        fee_rate_sat_vb: 2,
+        max_reserve_utxos: 0,
         start_height: 0,
     };
     cfg.network()?;
@@ -981,4 +1309,40 @@ pub fn init(dir: &Path, network: &str, confirmations: u64, min_deposit_sats: u64
 
 pub fn outpoint_display(o: &OutPoint) -> String {
     o.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_prune_drops_finished_redeems_and_rotations_while_preserving_active() {
+        let mut st = State::default();
+        st.paid.insert(1, "tx1".into());
+        st.paid.insert(2, "tx2".into());
+        st.versions.insert("redeem:1".into(), Versions { anchor: "a:0".into(), txids: vec!["tx1".into()] });
+        st.versions.insert("redeem:2".into(), Versions { anchor: "b:0".into(), txids: vec!["tx2".into()] });
+        st.versions.insert("consolidation:c:0".into(), Versions { anchor: "c:0".into(), txids: vec!["txc".into()] });
+
+        let pending = BTreeSet::from([2u64]);
+        assert!(st.prune_redeems(&pending));
+        assert!(!st.prune_redeems(&pending));
+        assert_eq!(st.paid.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(st.versions.contains_key("redeem:2"));
+        assert!(!st.versions.contains_key("redeem:1"));
+        assert!(st.versions.contains_key("consolidation:c:0"));
+
+        st.rotated.insert("h1".into(), "r1".into());
+        st.rotated.insert("h2".into(), "r2".into());
+        st.versions.insert("rotation:h1".into(), Versions { anchor: "d:0".into(), txids: vec!["r1".into()] });
+        st.versions.insert("rotation:h2".into(), Versions { anchor: "e:0".into(), txids: vec!["r2".into()] });
+        assert!(st.prune_rotations(Some("h2")));
+        assert_eq!(st.rotated.keys().cloned().collect::<Vec<_>>(), vec!["h2"]);
+        assert!(!st.versions.contains_key("rotation:h1"));
+        assert!(st.versions.contains_key("rotation:h2"));
+
+        assert!(st.prune_rotations(None));
+        assert!(st.rotated.is_empty());
+        assert!(!st.versions.contains_key("rotation:h2"));
+    }
 }

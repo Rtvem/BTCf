@@ -245,6 +245,15 @@ fn a_node_restarts_from_its_snapshot_a_fresh_one_starts_from_a_trusted_snapshot_
     assert_eq!(b.height(), 0);
     b.install_snapshot(&bytes, trusted).unwrap();
     assert_eq!(b.height(), SNAPSHOT_EVERY);
+
+    // An old-blockhash transaction already sitting in a fresh node's mempool is pruned once a snapshot lands.
+    let mut c = fresh();
+    let stale_sig = c.admit(tx.clone(), false, false).unwrap();
+    assert_eq!(c.mempool_len(), 1);
+    c.install_snapshot(&bytes, trusted).unwrap();
+    assert_eq!(c.mempool_len(), 0);
+    assert!(!c.is_pending(&stale_sig));
+    assert_eq!(c.dropped(&stale_sig), Some(&btcf_runtime::TxError::BlockhashNotFound));
     for (block, cert) in &blocks[SNAPSHOT_EVERY as usize..] {
         assert!(b.apply_synced(block.clone(), Some(cert.clone())).unwrap());
     }

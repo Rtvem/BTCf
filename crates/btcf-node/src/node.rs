@@ -16,7 +16,7 @@ use btcf_runtime::{Genesis, Hash, Pubkey, Signature, Transaction, TxError};
 use crate::chain::{wall_secs, Chain, ChainError, Clock, Storage, CHECKPOINT, MAX_BLOCK_TXS};
 use crate::consensus::{Consensus, Output, Timeout, Timeouts};
 use crate::net::{encode, ConnId, NetEvent, Network, PeerSender};
-use crate::types::{Block, CompactProposal, Identity, Message};
+use crate::types::{Block, CompactProposal, Identity, Message, Proposal};
 
 /// Size of a snapshot part on the wire (frames are capped at 16 MB).
 const SNAPSHOT_PART: usize = 4 << 20;
@@ -105,6 +105,8 @@ struct PendingCompact {
     txs: Vec<Option<Transaction>>,
     /// The missing transactions were asked from `conn`.
     asked: bool,
+    /// The rebuilt block missed its `tx_root` once: every transaction was asked again from `conn`.
+    refetched: bool,
 }
 
 /// Compact proposals being rebuilt, and full blocks kept to answer [`Message::GetBlockTxs`].
@@ -139,7 +141,7 @@ pub struct Node {
     trace: bool,
     pending_compact: Vec<PendingCompact>,
     /// Compact proposals already rebuilt (their rebroadcasts are ignored).
-    rebuilt: VecDeque<Hash>,
+    rebuilt: VecDeque<(u64, u32, Hash)>,
     /// A compact proposal names transactions not in the mempool: the relayed transactions queued
     /// behind consensus messages are admitted first, then the rest is asked from the sender.
     want_txs: bool,
@@ -443,16 +445,26 @@ impl Node {
             Message::CompactProposal(c) => self.on_compact(conn, *c),
             Message::GetBlockTxs { block, indices } => {
                 if let Some((_, b)) = self.recent_blocks.iter().find(|(h, _)| *h == block) {
-                    let txs = indices.iter().filter_map(|&i| b.txs.get(i as usize).map(|tx| (i, tx.clone()))).collect();
-                    let b = Message::BlockTxs { block, txs };
-                    self.send_to(conn, &b);
+                    if indices.len() <= b.txs.len() && indices.windows(2).all(|w| w[0] < w[1]) {
+                        let txs = indices.iter().filter_map(|&i| b.txs.get(i as usize).map(|tx| (i, tx.clone()))).collect();
+                        let b = Message::BlockTxs { block, txs };
+                        self.send_to(conn, &b);
+                    }
                 }
             }
             Message::BlockTxs { block, txs } => {
-                if let Some(p) = self.pending_compact.iter_mut().find(|p| p.hash == block) {
-                    for (i, tx) in txs {
-                        let i = i as usize;
-                        if i < p.txs.len() && p.txs[i].is_none() && tx.signatures.first() == Some(&p.proposal.ids[i]) {
+                if let Some(p) = self.pending_compact.iter_mut().find(|p| p.hash == block && p.conn == conn && p.asked) {
+                    let candidates: Vec<(usize, Transaction)> = txs
+                        .into_iter()
+                        .filter_map(|(i, tx)| {
+                            let i = i as usize;
+                            (i < p.txs.len() && p.txs[i].is_none() && tx.signatures.first() == Some(&p.proposal.ids[i])).then_some((i, tx))
+                        })
+                        .collect();
+                    let refs: Vec<&Transaction> = candidates.iter().map(|(_, tx)| tx).collect();
+                    let valid = self.chain.checked.verify_each(&refs);
+                    for ((i, tx), ok) in candidates.into_iter().zip(valid) {
+                        if ok {
                             p.txs[i] = Some(tx);
                         }
                     }
@@ -481,22 +493,60 @@ impl Node {
     /// A compact proposal: rebuilt from the mempool if possible, otherwise kept until the missing
     /// transactions arrive (relayed, or asked from the sender).
     fn on_compact(&mut self, conn: ConnId, c: CompactProposal) {
-        if c.height <= self.chain.height() || c.ids.len() > MAX_BLOCK_TXS {
+        // The next height, or the one after (consensus buffers it while finishing the current one).
+        let next = self.chain.height() + 1;
+        if c.chain != self.chain.chain_id() || !(next..=next + 1).contains(&c.height) || c.ids.len() > MAX_BLOCK_TXS {
             return;
         }
         let hash = c.block_hash();
-        if self.rebuilt.contains(&hash) || self.pending_compact.iter().any(|p| p.hash == hash) {
+        let key = (c.height, c.round, hash);
+        if self.rebuilt.contains(&key)
+            || self.pending_compact.iter().any(|p| (p.proposal.height, p.proposal.round, p.hash) == key)
+        {
             return;
         }
-        // Only a validator's signed proposal is worth a mempool scan.
-        if !self.chain.validators().contains(&c.proposer) || !c.verify(&self.chain.pq_keys()) {
+        // Only the expected proposer's signed proposal for this (height, round) is worth a mempool
+        // scan. One height ahead the validator set may still change: a validator is enough.
+        let validators = self.chain.validators();
+        if validators.is_empty() {
             return;
+        }
+        let expected = validators[((c.height + c.round as u64) % validators.len() as u64) as usize];
+        let proposer_ok = match c.height == next {
+            true => c.proposer == expected,
+            false => validators.contains(&c.proposer),
+        };
+        if !proposer_ok || !c.verify(&self.chain.pq_keys()) {
+            return;
+        }
+        if let Some((_, block)) = self.recent_blocks.iter().find(|(h, _)| *h == hash) {
+            if block.header == c.header
+                && block.txs.len() == c.ids.len()
+                && block.txs.iter().zip(&c.ids).all(|(tx, id)| tx.signatures.first() == Some(id))
+            {
+                let full = Proposal {
+                    chain: c.chain,
+                    height: c.height,
+                    round: c.round,
+                    valid_round: c.valid_round,
+                    block: block.clone(),
+                    proposer: c.proposer,
+                    signature: c.signature,
+                    pq_signature: c.pq_signature,
+                };
+                self.rebuilt.push_back(key);
+                if self.rebuilt.len() > RECENT_PROPOSALS {
+                    self.rebuilt.pop_front();
+                }
+                self.on_consensus(conn, Message::Proposal(Box::new(full)));
+                return;
+            }
         }
         let txs = self.chain.mempool_lookup(&c.ids);
         if self.pending_compact.len() >= RECENT_PROPOSALS {
             self.pending_compact.remove(0);
         }
-        self.pending_compact.push(PendingCompact { conn, hash, proposal: c, txs, asked: false });
+        self.pending_compact.push(PendingCompact { conn, hash, proposal: c, txs, asked: false, refetched: false });
         self.complete_compact(false);
     }
 
@@ -512,7 +562,8 @@ impl Node {
         while i < self.pending_compact.len() {
             let p = &mut self.pending_compact[i];
             let missing: Vec<usize> = (0..p.txs.len()).filter(|&j| p.txs[j].is_none()).collect();
-            if !missing.is_empty() {
+            // A refetched proposal takes its transactions from the sender only.
+            if !missing.is_empty() && !p.refetched {
                 let ids: Vec<Signature> = missing.iter().map(|&j| p.proposal.ids[j]).collect();
                 for (&j, tx) in missing.iter().zip(self.chain.mempool_lookup(&ids)) {
                     p.txs[j] = tx;
@@ -534,18 +585,30 @@ impl Node {
         for (conn, m) in asks {
             self.send_to(conn, &m);
         }
-        for p in ready {
-            let txs: Vec<Transaction> = p.txs.into_iter().flatten().collect();
+        for mut p in ready {
+            let txs: Vec<Transaction> = p.txs.iter().filter_map(|t| t.clone()).collect();
             match p.proposal.rebuild(txs) {
                 Some(full) => {
                     self.remember_block(p.hash, full.block.clone());
-                    self.rebuilt.push_back(p.hash);
+                    self.rebuilt.push_back((p.proposal.height, p.proposal.round, p.hash));
                     if self.rebuilt.len() > RECENT_PROPOSALS {
                         self.rebuilt.pop_front();
                     }
                     self.on_consensus(p.conn, Message::Proposal(Box::new(full)));
                 }
-                None => eprintln!("compact proposal {} from peer {}: transactions do not match its header", p.hash, p.conn),
+                None => {
+                    eprintln!("compact proposal {} from peer {}: transactions do not match its header", p.hash, p.conn);
+                    // A local copy may carry other co-signer signatures than the proposed one: ask
+                    // the sender for every transaction, once. A second mismatch drops the proposal.
+                    if !p.refetched && self.pending_compact.len() < RECENT_PROPOSALS {
+                        p.txs = vec![None; p.proposal.ids.len()];
+                        p.asked = true;
+                        p.refetched = true;
+                        let m = Message::GetBlockTxs { block: p.hash, indices: (0..p.txs.len() as u32).collect() };
+                        self.send_to(p.conn, &m);
+                        self.pending_compact.push(p);
+                    }
+                }
             }
         }
     }
@@ -700,5 +763,226 @@ impl Node {
 
     pub fn chain_id(&self) -> Hash {
         self.chain.chain_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::Receiver;
+
+    use btcf_runtime::{GenesisParams, Keypair, Signer};
+    use solana_instruction::Instruction;
+
+    use super::*;
+    use crate::types::BlockHeader;
+
+    fn test_node() -> (Node, Vec<Keypair>, Receiver<Arc<Vec<u8>>>, Receiver<Arc<Vec<u8>>>) {
+        let keys: Vec<Keypair> = (0..4).map(|i| Keypair::new_from_array([40 + i as u8; 32])).collect();
+        let genesis = Genesis {
+            genesis_ts: 1_700_000_000,
+            params: GenesisParams { min_deposit_sats: 1_000, min_redeem_sats: 1_000, ..Default::default() },
+            validators: keys.iter().map(|k| k.pubkey()).collect(),
+            fee_per_signature: 1_000,
+            pq_keys: Vec::new(),
+            bitcoin_keys: Vec::new(),
+        };
+        let mut node = Node::new(
+            genesis,
+            keys[0].insecure_clone().into(),
+            None,
+            Storage::default(),
+            Timeouts::default(),
+            100,
+            Box::new(|| 1_700_000_005),
+        )
+        .unwrap();
+        let (s1, rx1) = PeerSender::for_test();
+        let (s2, rx2) = PeerSender::for_test();
+        node.peers.insert(1, s1);
+        node.peers.insert(2, s2);
+        (node, keys, rx1, rx2)
+    }
+
+    fn sample_tx(tag: u8) -> Transaction {
+        let payer = Keypair::new_from_array([10 + tag; 32]);
+        let ix = Instruction::new_with_bytes(Pubkey::new_from_array([99; 32]), &[tag], vec![]);
+        Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], Hash::default())
+    }
+
+    fn proposer_for(node: &Node, keys: &[Keypair], height: u64, round: u32) -> Identity {
+        let vs = node.chain.validators();
+        let pk = vs[((height + round as u64) % vs.len() as u64) as usize];
+        Identity::from(keys.iter().find(|k| k.pubkey() == pk).unwrap().insecure_clone())
+    }
+
+    fn decode(frame: Arc<Vec<u8>>) -> Message {
+        bincode::deserialize(&frame[4..]).unwrap()
+    }
+
+    #[test]
+    fn get_block_txs_refuses_oversized_or_unsorted_indices() {
+        let (mut node, keys, rx1, _rx2) = test_node();
+        let tx0 = sample_tx(0);
+        let tx1 = sample_tx(1);
+        let txs = vec![tx0.clone(), tx1.clone()];
+        let block = Arc::new(Block {
+            header: BlockHeader {
+                height: 1,
+                parent: Hash::default(),
+                timestamp: 1_700_000_005,
+                producer: keys[0].pubkey(),
+                tx_root: Block::tx_root(&txs),
+                state_hash: Hash::default(),
+            },
+            txs,
+        });
+        let hash = block.hash();
+        node.remember_block(hash, block);
+
+        node.on_message(1, Message::GetBlockTxs { block: hash, indices: vec![1, 0] });
+        assert!(rx1.try_recv().is_err(), "unsorted indices must be ignored");
+
+        node.on_message(1, Message::GetBlockTxs { block: hash, indices: vec![0, 0] });
+        assert!(rx1.try_recv().is_err(), "duplicate indices must be ignored");
+
+        node.on_message(1, Message::GetBlockTxs { block: hash, indices: vec![0, 1, 2] });
+        assert!(rx1.try_recv().is_err(), "oversized index list must be ignored");
+
+        node.on_message(1, Message::GetBlockTxs { block: hash, indices: vec![0, 1] });
+        assert_eq!(decode(rx1.try_recv().unwrap()), Message::BlockTxs { block: hash, txs: vec![(0, tx0), (1, tx1)] });
+    }
+
+    #[test]
+    fn on_compact_checks_chain_height_proposer_and_reuses_rebuilt_block_across_rounds() {
+        let (mut node, keys, rx1, rx2) = test_node();
+        let p0 = proposer_for(&node, &keys, 1, 0);
+        let p1 = proposer_for(&node, &keys, 1, 1);
+        let tx0 = sample_tx(0);
+        let block = Block {
+            header: BlockHeader {
+                height: 1,
+                parent: Hash::default(),
+                timestamp: 1_700_000_005,
+                producer: p0.pubkey(),
+                tx_root: Block::tx_root(std::slice::from_ref(&tx0)),
+                state_hash: Hash::default(),
+            },
+            txs: vec![tx0.clone()],
+        };
+        let hash = block.hash();
+
+        let wrong_chain = Proposal::new(&p0, Hash::new_from_array([99; 32]), 1, 0, None, block.clone()).compact();
+        node.on_compact(1, wrong_chain);
+        assert!(node.pending_compact.is_empty() && node.rebuilt.is_empty());
+
+        let wrong_height = Proposal::new(&p0, node.chain_id(), 3, 0, None, block.clone()).compact();
+        node.on_compact(1, wrong_height);
+        assert!(node.pending_compact.is_empty() && node.rebuilt.is_empty());
+
+        let ahead = Proposal::new(&p0, node.chain_id(), 2, 0, None, block.clone()).compact();
+        node.on_compact(1, ahead);
+        assert_eq!(node.pending_compact.len(), 1, "one height ahead is kept for consensus' buffer");
+        node.pending_compact.clear();
+
+        let wrong_proposer = Proposal::new(&p1, node.chain_id(), 1, 0, None, block.clone()).compact();
+        node.on_compact(1, wrong_proposer);
+        assert!(node.pending_compact.is_empty() && node.rebuilt.is_empty());
+
+        // Round 0 proposal from the expected proposer is rebuilt via BlockTxs.
+        let r0 = Proposal::new(&p0, node.chain_id(), 1, 0, None, block.clone()).compact();
+        node.on_compact(1, r0);
+        assert_eq!(node.pending_compact.len(), 1);
+        node.complete_compact(true);
+        while rx1.try_recv().is_ok() {}
+        while rx2.try_recv().is_ok() {}
+        node.on_message(1, Message::BlockTxs { block: hash, txs: vec![(0, tx0)] });
+        assert!(node.pending_compact.is_empty());
+        assert!(node.rebuilt.contains(&(1, 0, hash)));
+
+        // Re-proposing the same locked block at round 1 must reuse `recent_blocks` without re-asking.
+        while rx2.try_recv().is_ok() {}
+        let r1 = Proposal::new(&p1, node.chain_id(), 1, 1, Some(0), block).compact();
+        node.on_compact(2, r1);
+        assert!(node.pending_compact.is_empty());
+        assert!(node.rebuilt.contains(&(1, 1, hash)));
+        while let Ok(frame) = rx2.try_recv() {
+            assert!(!matches!(decode(frame), Message::GetBlockTxs { .. }), "must reuse recent_blocks instead of asking");
+        }
+    }
+
+    #[test]
+    fn block_txs_checks_sender_and_signatures_and_keeps_pending_compact_on_rebuild_mismatch() {
+        let (mut node, keys, rx1, _rx2) = test_node();
+        let p0 = proposer_for(&node, &keys, 1, 0);
+        let p1 = proposer_for(&node, &keys, 1, 1);
+        let tx0 = sample_tx(0);
+        let tx1 = sample_tx(1);
+        let block = Block {
+            header: BlockHeader {
+                height: 1,
+                parent: Hash::default(),
+                timestamp: 1_700_000_005,
+                producer: p0.pubkey(),
+                tx_root: Block::tx_root(std::slice::from_ref(&tx0)),
+                state_hash: Hash::default(),
+            },
+            txs: vec![tx0.clone()],
+        };
+        let hash = block.hash();
+
+        node.on_compact(1, Proposal::new(&p0, node.chain_id(), 1, 0, None, block).compact());
+        assert_eq!(node.pending_compact.len(), 1);
+
+        // Ignored before GetBlockTxs has been asked from conn 1.
+        node.on_message(1, Message::BlockTxs { block: hash, txs: vec![(0, tx0.clone())] });
+        assert!(node.pending_compact[0].txs[0].is_none());
+
+        node.complete_compact(true);
+        assert!(node.pending_compact[0].asked);
+        assert!(matches!(decode(rx1.try_recv().unwrap()), Message::GetBlockTxs { .. }));
+
+        // Ignored when arriving from a different connection.
+        node.on_message(2, Message::BlockTxs { block: hash, txs: vec![(0, tx0.clone())] });
+        assert!(node.pending_compact[0].txs[0].is_none());
+
+        // Rejected when the ed25519 signature is invalid even if signatures[0] matches ids[0].
+        let mut forged_sig_tx = tx1.clone();
+        forged_sig_tx.signatures[0] = tx0.signatures[0];
+        node.on_message(1, Message::BlockTxs { block: hash, txs: vec![(0, forged_sig_tx)] });
+        assert!(node.pending_compact[0].txs[0].is_none());
+
+        // Accepted when valid from conn 1.
+        node.on_message(1, Message::BlockTxs { block: hash, txs: vec![(0, tx0)] });
+        assert!(node.pending_compact.is_empty());
+        assert!(node.rebuilt.contains(&(1, 0, hash)));
+
+        // A tx_root mismatch asks the sender for every transaction once, then drops the proposal.
+        let bad_block = Block {
+            header: BlockHeader {
+                height: 1,
+                parent: Hash::default(),
+                timestamp: 1_700_000_005,
+                producer: p1.pubkey(),
+                tx_root: Hash::new_from_array([77; 32]),
+                state_hash: Hash::default(),
+            },
+            txs: vec![tx1.clone()],
+        };
+        let bad_hash = bad_block.hash();
+        node.on_compact(1, Proposal::new(&p1, node.chain_id(), 1, 1, None, bad_block).compact());
+        node.complete_compact(true);
+        while rx1.try_recv().is_ok() {}
+        node.on_message(1, Message::BlockTxs { block: bad_hash, txs: vec![(0, tx1.clone())] });
+        assert_eq!(node.pending_compact.len(), 1);
+        assert_eq!(node.pending_compact[0].hash, bad_hash);
+        assert!(node.pending_compact[0].asked && node.pending_compact[0].refetched);
+        assert!(node.pending_compact[0].txs[0].is_none());
+        assert_eq!(decode(rx1.try_recv().unwrap()), Message::GetBlockTxs { block: bad_hash, indices: vec![0] });
+        // The mempool is not used for a refetched proposal; the second mismatch drops it.
+        node.complete_compact(false);
+        assert!(node.pending_compact[0].txs[0].is_none());
+        node.on_message(1, Message::BlockTxs { block: bad_hash, txs: vec![(0, tx1)] });
+        assert!(node.pending_compact.is_empty());
+        assert!(!node.rebuilt.iter().any(|(_, _, h)| *h == bad_hash));
     }
 }

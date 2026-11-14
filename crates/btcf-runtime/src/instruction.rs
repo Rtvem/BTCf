@@ -74,6 +74,14 @@ pub enum BankInstruction {
     /// `Custody::hash` is `target`. At quorum that multisig holds the reserve and the miners' fee
     /// is written off. Accounts: `[validator (signer)]`.
     AttestRotation { btc_txid: [u8; 32], fee_sats: u64, target: [u8; 32] },
+    /// One validator's attestation that Bitcoin transaction `btc_txid` merged outputs of the
+    /// reserve multisig into one output of the same multisig, paying `fee_sats` to miners. At
+    /// quorum the fee is written off, once per transaction. Accounts: `[validator (signer)]`.
+    AttestConsolidation { btc_txid: [u8; 32], fee_sats: u64 },
+    /// One validator's attestation that redemption `id` can never be paid (a destination the
+    /// bridges do not pay, or an amount below the Bitcoin fee of its payment). At quorum the
+    /// claim is released and the owner credited at the current rate. Accounts: `[validator (signer)]`.
+    AttestRefund { id: u64 },
 }
 
 impl BankInstruction {
@@ -94,6 +102,8 @@ impl BankInstruction {
                 | Self::AttestDeposit { .. }
                 | Self::AttestSettle { .. }
                 | Self::AttestRotation { .. }
+                | Self::AttestConsolidation { .. }
+                | Self::AttestRefund { .. }
         )
     }
 }
@@ -210,6 +220,14 @@ pub fn leave(account: &Pubkey) -> Instruction {
 
 pub fn attest_rotation(btc_txid: [u8; 32], fee_sats: u64, target: [u8; 32], validator: &Pubkey) -> Instruction {
     bank(BankInstruction::AttestRotation { btc_txid, fee_sats, target }, vec![AccountMeta::new_readonly(*validator, true)])
+}
+
+pub fn attest_consolidation(btc_txid: [u8; 32], fee_sats: u64, validator: &Pubkey) -> Instruction {
+    bank(BankInstruction::AttestConsolidation { btc_txid, fee_sats }, vec![AccountMeta::new_readonly(*validator, true)])
+}
+
+pub fn attest_refund(id: u64, validator: &Pubkey) -> Instruction {
+    bank(BankInstruction::AttestRefund { id }, vec![AccountMeta::new_readonly(*validator, true)])
 }
 
 pub fn attest_settle(id: u64, btc_txid: [u8; 32], validator: &Pubkey) -> Instruction {

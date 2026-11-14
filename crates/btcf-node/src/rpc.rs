@@ -323,15 +323,22 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                 "minDepositSats": p.min_deposit_sats, "minRedeemSats": p.min_redeem_sats,
                 "minStake": p.min_stake, "unbondingSeconds": p.unbonding_seconds,
                 "btcConfirmations": node.bridge.as_ref().map(|b| b.config.confirmations),
-                "btcWithdrawalFeeSats": node.bridge.as_ref().map(|b| b.config.withdrawal_fee_sats),
+                // A one-input payment with change from the current multisig: the fee follows its weight.
+                "btcWithdrawalFeeSats": node.bridge.as_ref().map(|b| b.payment_fee(rt.custody())),
+                "btcFeeRateSatVb": node.bridge.as_ref().map(|b| b.config.fee_rate_sat_vb),
             }))
         }
         "btcf_getDepositAddress" => {
+            // A mint pays the reserve address and names the account in a 32-byte OP_RETURN of the
+            // same transaction (SPEC §8): the address is the reserve's, the same for everyone.
             let key = pubkey_param(params, 0)?;
-            let fed = crate::bridge::federation(rt.custody()).map_err(|e| RpcError(-32001, e))?;
-            let b = node.bridge.as_mut().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
-            let (address, script) = b.register(key, &fed).map_err(|e| RpcError(-32001, e))?;
-            Ok(json!({"address": address, "tapscript": script, "network": b.config.network,
+            let b = node.bridge.as_ref().ok_or_else(|| RpcError(-32001, "this node has no Bitcoin bridge configured".into()))?;
+            let network = b.config.network().map_err(|e| RpcError(-32001, e))?;
+            let target = rt.target_custody();
+            let custody = if target != *rt.custody() && !target.keys.is_empty() { target } else { rt.custody().clone() };
+            let fed = crate::bridge::federation(&custody).map_err(|e| RpcError(-32001, e))?;
+            let address = crate::bridge::reserve_address(network, &fed).map_err(|e| RpcError(-32001, e))?;
+            Ok(json!({"address": address, "opReturn": hex(&key.to_bytes()), "network": b.config.network,
                       "confirmations": b.config.confirmations, "minDepositSats": b.config.min_deposit_sats}))
         }
         "btcf_getDepositRecipients" => {
@@ -366,6 +373,10 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                 "freeSats": l.reserve_free().unwrap_or(0),
             }))
         }
+        "btcf_getBitcoinTxStatus" => {
+            let txid = txid_param(params, 0)?;
+            Ok(json!({"used": rt.btc_spent(&txid)}))
+        }
         "btcf_getDepositStatus" => {
             let txid = txid_param(params, 0)?;
             let vout = param(params, 1).and_then(Value::as_u64).ok_or_else(|| invalid("expected vout"))? as u32;
@@ -395,6 +406,9 @@ fn dispatch(node: &mut Node, method: &str, params: &Value) -> R {
                         "txid": btcf_runtime::txid_hex(btc_txid), "attesters": by}),
                     btcf_runtime::Attestation::Rotation { btc_txid, fee_sats, target } => json!({"kind": "rotation",
                         "txid": btcf_runtime::txid_hex(btc_txid), "feeSats": fee_sats, "target": hex(target), "attesters": by}),
+                    btcf_runtime::Attestation::Consolidation { btc_txid, fee_sats } => json!({"kind": "consolidation",
+                        "txid": btcf_runtime::txid_hex(btc_txid), "feeSats": fee_sats, "attesters": by}),
+                    btcf_runtime::Attestation::Refund { id } => json!({"kind": "refund", "id": id, "attesters": by}),
                 }
             })
             .collect::<Vec<_>>())),

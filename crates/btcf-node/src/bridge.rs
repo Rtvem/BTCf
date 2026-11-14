@@ -23,11 +23,23 @@ pub struct BridgeConfig {
     /// Bitcoin confirmations before a deposit or a payment is attested.
     pub confirmations: u64,
     pub min_deposit_sats: u64,
-    /// Bitcoin network fee deducted from each redemption payout.
+    /// Minimum Bitcoin miners' fee of a reserve transaction (deducted from a redemption payout).
     pub withdrawal_fee_sats: u64,
+    /// Miners' fee in sats per vbyte: a 67-of-100 spend weighs about 2,000 vbytes per input, so
+    /// a fixed fee cannot follow the size of the federation.
+    #[serde(default = "default_fee_rate")]
+    pub fee_rate_sat_vb: u64,
+    /// The bridges merge the reserve's outputs above this count (0: as many as one standard
+    /// transaction can spend), so that a payment or the reserve move always fits in one.
+    #[serde(default)]
+    pub max_reserve_utxos: u64,
     /// First Bitcoin block the bridges read: 0 on regtest, a recent height on Signet.
     #[serde(default)]
     pub start_height: u64,
+}
+
+fn default_fee_rate() -> u64 {
+    2
 }
 
 impl BridgeConfig {
@@ -129,5 +141,18 @@ impl NodeBridge {
             }
         }
         Ok((address, ws.to_hex_string()))
+    }
+
+    /// Miners' fee of a one-input payment with change from multisig `custody` (the configured
+    /// minimum when the multisig is not known).
+    pub fn payment_fee(&self, custody: &btcf_runtime::Custody) -> u64 {
+        let min = self.config.withdrawal_fee_sats;
+        let Ok(fed) = federation(custody) else { return min };
+        let out = btcf_bitcoin::bitcoin::TxOut {
+            value: btcf_bitcoin::bitcoin::Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(vec![0; 34]),
+        };
+        btcf_bitcoin::withdrawal::spend_weight(&fed, 1, &[out.clone(), out])
+            .map_or(min, |w| btcf_bitcoin::withdrawal::fee_for(w, min, self.config.fee_rate_sat_vb))
     }
 }

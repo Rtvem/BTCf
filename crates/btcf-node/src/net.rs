@@ -39,6 +39,12 @@ impl PeerSender {
     pub fn send(&self, frame: Arc<Vec<u8>>) -> bool {
         self.tx.try_send(frame).is_ok()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Receiver<Arc<Vec<u8>>>) {
+        let (tx, rx) = mpsc::sync_channel(MAX_QUEUED);
+        (Self { tx }, rx)
+    }
 }
 
 /// Where connection events go; returns `false` once the node has stopped.

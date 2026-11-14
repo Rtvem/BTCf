@@ -107,14 +107,22 @@ impl Default for Storage {
     }
 }
 
-/// A mempool transaction: when it arrived, and a digest of its bytes (whose signatures were verified).
+/// A mempool transaction: when it arrived, a digest of its bytes (whose signatures were verified),
+/// its encoded byte length, and the transaction itself for O(1) compact-proposal lookup.
 struct Pending {
     received_ms: u64,
     digest: [u8; 32],
+    size: u64,
+    tx: Transaction,
+}
+
+fn digest_and_size(tx: &Transaction) -> ([u8; 32], u64) {
+    let raw = bincode::serialize(tx).expect("a transaction always encodes");
+    (Sha256::digest(&raw).into(), raw.len() as u64)
 }
 
 fn digest(tx: &Transaction) -> [u8; 32] {
-    Sha256::digest(bincode::serialize(tx).expect("a transaction always encodes")).into()
+    digest_and_size(tx).0
 }
 
 /// Transactions (by digest of their bytes) whose ed25519 signatures this node has checked,
@@ -686,7 +694,8 @@ impl Chain {
             return Err(TxError::BlockhashNotFound);
         }
         // Its ed25519 signatures are verified: blocks carrying these very bytes skip that.
-        self.pending.insert(sig, Pending { received_ms: wall_ms(), digest: digest(&tx) });
+        let (digest, size) = digest_and_size(&tx);
+        self.pending.insert(sig, Pending { received_ms: wall_ms(), digest, size, tx: tx.clone() });
         self.dropped.remove(&sig);
         self.mempool.push_back(tx);
         Ok(sig)
@@ -695,19 +704,7 @@ impl Chain {
     /// Mempool transactions by first signature, for rebuilding a compact proposal; `None` where
     /// this node does not have it.
     pub fn mempool_lookup(&self, ids: &[Signature]) -> Vec<Option<Transaction>> {
-        let mut want: HashMap<&Signature, Vec<usize>> = HashMap::with_capacity(ids.len());
-        for (i, id) in ids.iter().enumerate() {
-            want.entry(id).or_default().push(i);
-        }
-        let mut found = vec![None; ids.len()];
-        for tx in &self.mempool {
-            if let Some(slots) = tx.signatures.first().and_then(|s| want.get(s)) {
-                for &i in slots {
-                    found[i] = Some(tx.clone());
-                }
-            }
-        }
-        found
+        ids.iter().map(|id| self.pending.get(id).map(|p| p.tx.clone())).collect()
     }
 
     fn record_dropped(&mut self, sig: Signature, why: TxError) {
@@ -981,6 +978,7 @@ impl Chain {
         self.start_from(&snap, rt);
         self.unproven.clear();
         self.executed.clear();
+        self.prune_mempool(&HashSet::new());
         Ok(())
     }
 
@@ -1043,7 +1041,10 @@ impl App for Chain {
             if txs.len() == MAX_BLOCK_TXS {
                 break;
             }
-            let size = bincode::serialized_size(tx).unwrap_or(u64::MAX);
+            let size = tx.signatures.first().and_then(|s| self.pending.get(s)).map_or_else(
+                || bincode::serialized_size(tx).unwrap_or(u64::MAX),
+                |p| p.size,
+            );
             if bytes + size > MAX_BLOCK_BYTES {
                 continue;
             }
@@ -1103,5 +1104,27 @@ mod tests {
         let checked = Checked::default();
         assert_eq!(checked.verify_each(&[&good, &forged]), [true, false]);
         assert_eq!(checked.verify_each(&[&forged, &good]), [false, true], "a failure is not remembered as a success");
+    }
+
+    #[test]
+    fn mempool_lookup_returns_admitted_transactions_and_drops_committed() {
+        let v = Keypair::new_from_array([1; 32]);
+        let genesis = Genesis {
+            genesis_ts: 995,
+            params: Default::default(),
+            validators: vec![v.pubkey()],
+            fee_per_signature: 5,
+            pq_keys: Vec::new(),
+            bitcoin_keys: Vec::new(),
+        };
+        let mut chain = Chain::new(genesis, v.pubkey(), Box::new(|| 1_000)).unwrap();
+        let (alice, bob) = (Keypair::new_from_array([2; 32]), Keypair::new_from_array([3; 32]));
+        let bh = chain.tip_hash();
+        let tx1 = Transaction::new_signed_with_payer(&[ix::transfer(&alice.pubkey(), &bob.pubkey(), 5)], Some(&alice.pubkey()), &[&alice], bh);
+        let tx2 = Transaction::new_signed_with_payer(&[ix::transfer(&bob.pubkey(), &alice.pubkey(), 7)], Some(&bob.pubkey()), &[&bob], bh);
+        let sig1 = chain.admit(tx1.clone(), false, false).unwrap();
+        let sig2 = chain.admit(tx2.clone(), false, false).unwrap();
+        let missing = Signature::from([99u8; 64]);
+        assert_eq!(chain.mempool_lookup(&[sig2, missing, sig1]), vec![Some(tx2), None, Some(tx1)]);
     }
 }

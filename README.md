@@ -144,11 +144,15 @@ scripts/localnet.sh start && node apps/web/e2e.mjs   # parcours complet dans un 
 Les tests `btcf-bitcoin` et `btcf-bridge` démarrent un `bitcoind` regtest isolé
 (`crates/btcf-bitcoin/install-bitcoin.sh`) ; sans `bitcoind`, ils affichent SKIP.
 
+Un réseau local créé avant la fusion automatique des UTXO de la caisse doit être recréé
+(`scripts/localnet.sh reset`) : format d'instantané 2 et nouvelles instructions `AttestConsolidation`,
+`AttestRefund`.
+
 ## État vérifié (v0.2)
 
 Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validateurs :
 
-- 112 tests Rust du workspace (plus 3 lancés à la main : 2 mesures de débit et le consensus hybride à 100
+- 125 tests Rust du workspace (plus 3 lancés à la main : 2 mesures de débit et le consensus hybride à 100
   validateurs, environ 20 minutes), modèle de référence Python, 35 tests du SDK : verts ; parcours navigateur
   (`apps/web/e2e.mjs`) : émission, transfert, staking, rachat, candidature de validateur ;
 - de bout en bout sur Bitcoin regtest (`crates/btcf-bridge/tests/regtest_e2e.rs`), caisse Taproot : émission par
@@ -156,8 +160,8 @@ Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validat
   3-sur-3 des autres, puis rachat et émission sur la nouvelle adresse, réserve Bitcoin égale aux comptes ;
 - 100 validateurs : dépense 67-sur-100 acceptée et minée par Bitcoin Core ; consensus simulé avec 33 validateurs
   arrêtés (décide) et 34 (s'arrête sans fourche) ; certificat de 67 signatures hybrides : 228 723 octets ;
-- 4 500 à 6 200 transferts finalisés par seconde avec 4 validateurs sur la même machine, environ 16 000 avec un
-  seul (voir « Blocs ») ; finalité médiane d'environ 370 ms sur le réseau local au repos ;
+- 4 400 à 5 200 transferts finalisés par seconde avec 4 validateurs sur la même machine, 14 700 à 17 700 avec un
+  seul (16 000 transferts par lots de 250, clients sur la même machine ; voir « Blocs ») ; finalité médiane d'environ 370 ms sur le réseau local au repos ;
 - chaîne au repos : un bloc vide par minute, environ 0,7 Mo par jour (calculé d'après la taille des
   enregistrements : 157 octets par bloc vide, plus un certificat ML-DSA d'environ 10 Ko tous les 32 blocs ; 15 Mo par
   jour en v0.2, qui gardait un certificat par bloc) ;
@@ -166,9 +170,8 @@ Mesuré sur la machine de développement (6 Go, WSL), réseau local de 4 validat
 **Limites connues** : non audité ; Signet configuré (`start_height`) mais pas encore testé, mainnet refusé ;
 pas de slashing (par conception, la mise est rendue au départ) ; la caisse Bitcoin reste un multisig secp256k1,
 non post-quantique, et Taproot expose sa clé de sortie ; débit mesuré sur une seule machine, pas sur un réseau
-réel ; 100 validateurs vérifiés en simulation, pas sur 100 machines ; au-delà d'une cinquantaine d'UTXO à 100
-validateurs, le déplacement de la réserve dépasse le poids standard d'une transaction Bitcoin (consolidation non
-automatisée).
+réel ; 100 validateurs vérifiés en simulation, pas sur 100 machines ; le taux de frais Bitcoin est configuré, pas
+estimé d'après le marché.
 
 ## Licence
 

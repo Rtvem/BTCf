@@ -130,7 +130,9 @@ S −= b ;  R_com += payout
 ```
 
 Ordre des contrôles : `b = 0` → `ZeroAmount` ; `b > liquid` → `InsufficientLiquid` ; `payout < min_redeem_sats` →
-`BelowMinimum` ; `payout < min_sats_out` → `SlippageExceeded` ; `0 < S − b < MIN_SUPPLY` → `BelowSupplyFloor`.
+`BelowMinimum` ; `payout < min_sats_out` → `SlippageExceeded` ; `0 < S − b < MIN_SUPPLY` → `BelowSupplyFloor`. La chaîne
+exige en outre un script de sortie Bitcoin standard (`P2PKH`, `P2SH`, `P2WPKH`, `P2WSH`, `P2TR`), faute de quoi la
+demande est refusée.
 
 **Plancher de supply.** Un rachat doit laisser soit `S = 0`, soit `S ≥ MIN_SUPPLY`. Sans cela, un détenteur unique
 pourrait réduire la supply à quelques fsat alors que ses frais de rachat restent dans la réserve : un fsat vaudrait
@@ -143,11 +145,12 @@ Règlement (quorum, après confirmations de la transaction Bitcoin) : `R_tot −
 Les frais de minage Bitcoin sont prélevés sur `payout` (l'utilisateur reçoit `payout − frais_minage`,
 plafonnés par `max_btc_fee_sats` fixé à la demande). La réserve diminue donc d'exactement `payout`.
 
-Remboursement (quorum uniquement, si le règlement Bitcoin est impossible) : la créance est reconvertie au cours du
-moment, comme un dépôt sans frais : `m = floor(payout · S_eff / R)` (ou `payout` si `S = 0`), **`R` étant la réserve
-libre avant libération de la créance**, puis `R_com −= payout ; S += m` (`m > 0` exigé ; `SupplyCapExceeded` si
-`S_eff > MAX_SUPPLY` après l'opération). Il n'existe pas d'annulation
-unilatérale par l'utilisateur (risque de double paiement).
+Remboursement (quorum uniquement, si le règlement Bitcoin est impossible, par exemple un montant inférieur aux frais de
+minage minimum majorés du seuil de poussière) : les ponts des validateurs attestent `AttestRefund { id }` chacun de
+leur côté ; au quorum, la créance est reconvertie au cours du moment, comme un dépôt sans frais :
+`m = floor(payout · S_eff / R)` (ou `payout` si `S = 0`), **`R` étant la réserve libre avant libération de la
+créance**, puis `R_com −= payout ; S += m` (`m > 0` exigé ; `SupplyCapExceeded` si `S_eff > MAX_SUPPLY` après
+l'opération). Il n'existe pas d'annulation unilatérale par l'utilisateur (risque de double paiement).
 
 ### 4.4 Ajustements de réserve (quorum uniquement)
 
@@ -258,8 +261,8 @@ Multisig de la caisse : la chaîne enregistre la clé Bitcoin de chaque validate
 cible est celui des clés des validateurs actifs, seuil `floor(2k/3) + 1` sur `k` clés. Quand il diffère de `custody`
 (admission, départ, `SetValidators`), le coordinateur (premier validateur actif, par compte, qui détient une clé de
 `custody`) construit une transaction Bitcoin qui dépense toutes les UTXO de `custody` vers l'adresse de réserve cible,
-moins les frais de minage configurés ; chaque pont la reconstruit et ne cosigne qu'une transaction identique. Une fois
-confirmée, chaque validateur actif l'atteste (`AttestRotation { btc_txid, fee_sats, target }`, `target` = hash du
+moins les frais de minage (§8) ; chaque pont la reconstruit et ne cosigne qu'une transaction identique. Une fois
+confirmée, et seulement si elle emporte toute la réserve (hors poussière, §8), chaque validateur actif l'atteste (`AttestRotation { btc_txid, fee_sats, target }`, `target` = hash du
 multisig cible) ; au quorum, `custody` devient la cible, l'ancien multisig est gardé (`retired`) pour vérifier les
 paiements faits juste avant, et les frais sont constatés en dépréciation de réserve. Une réserve vide change de mains
 sans transaction (`btc_txid` nul). Pendant le déplacement, les émissions vont à la nouvelle adresse et les retraits
@@ -290,15 +293,30 @@ chemin par clé est inutilisable, seule la feuille dépense. Adresse dérivable 
 ```
 
 `x_i` : coordonnée x de la clé compressée du validateur `i`, clés triées par leur encodage compressé ; `m` = quorum
-`floor(2n/3)+1` ; `n ≤ MAX_VALIDATORS` (100). `recipient` vaut 32 zéros pour la caisse elle-même (une adresse par
-bénéficiaire reste dérivable avec son compte BTCf). Une dépense porte exactement `m` signatures Schnorr
+`floor(2n/3)+1` ; `n ≤ MAX_VALIDATORS` (100). `recipient` vaut 32 zéros pour la caisse (l'adresse de réserve). Une
+adresse par bénéficiaire serait dérivable de la même façon, mais elle n'est ni annoncée ni surveillée : un envoi vers
+elle ne serait pas crédité. Une dépense porte exactement `m` signatures Schnorr
 `SIGHASH_DEFAULT` (BIP 340) et une pile vide pour chaque autre clé. `OP_CHECKMULTISIG` (P2WSH, au plus 20 clés)
 ne suffisait pas au-delà de 20 validateurs.
 
 Limites Bitcoin : une transaction standard pèse au plus 400 000 unités ; avec 100 validateurs (67 signatures), une
-entrée pèse environ 7 900 unités, soit une cinquantaine d'entrées par transaction. Le frais fixe d'un paiement doit
-couvrir au moins 1 sat par vbyte ; les ponts refusent de construire une transaction qui ne respecte pas ces deux
-règles.
+entrée pèse environ 7 900 unités, soit une cinquantaine d'entrées par transaction. Le frais de minage d'une
+transaction de la caisse est `max(withdrawal_fee_sats, fee_rate_sat_vb × vsize)`, calculé sur son poids exact ; il
+est prélevé sur le montant d'un rachat, et passé en perte de réserve pour un déplacement ou une fusion. Les ponts
+refusent de construire une transaction sous 1 sat par vbyte ou au-dessus du poids standard.
+
+Pour que tout paiement et le déplacement tiennent en une transaction, la caisse garde au plus `k` sorties, `k` étant
+le nombre d'entrées d'une transaction standard à deux sorties (ou `max_reserve_utxos` s'il est plus petit). Au-delà,
+le coordinateur fusionne ses `k` plus petites sorties en une sortie de la même adresse ; un cosignataire ne signe que
+si sa propre vue dépasse `k` et que la fusion dépense exactement `k` de ses sorties. Une fois la fusion confirmée,
+chaque validateur actif l'atteste (`AttestConsolidation { btc_txid, fee_sats }`) ; au quorum, le frais est passé en
+perte de réserve. Une sortie qui vaut moins que le frais de sa propre entrée (de la poussière envoyée par n'importe
+qui) n'est jamais dépensée.
+
+Une transaction Bitcoin ne justifie qu'une opération : la chaîne enregistre le txid de chaque règlement, déplacement
+ou fusion (`btc_spends`) et refuse toute attestation qui le réutilise. Un paiement de rachat verse le montant dans sa
+première sortie ; chaque entrée dépense la sortie Taproot d'un multisig de la caisse, par sa feuille et son bloc de
+contrôle.
 
 L'adresse du compte BTCf existe avant le dépôt. Une transaction Bitcoin d'émission contient, dans le même message :
 

@@ -139,6 +139,7 @@ fn real_regtest_deposit_reorg_multisig_withdrawal_restart() {
         payout_sats: 60_000,
         fee_sats: 1_000,
         max_fee_sats: 1_000,
+        fee_rate: 0,
         destination,
     };
     let mut a = build_withdrawal_psbt(&fed, &utxos, &w).unwrap();
@@ -187,7 +188,7 @@ fn hundred_validators(rpc: &BitcoinRpc, wallet: &BitcoinRpc, mining: &str) {
         .require_network(Network::Regtest)
         .unwrap()
         .script_pubkey();
-    let w = Withdrawal { payout_sats: 1_500_000, fee_sats: 5_000, max_fee_sats: 5_000, destination };
+    let w = Withdrawal { payout_sats: 1_500_000, fee_sats: 5_000, max_fee_sats: 5_000, fee_rate: 0, destination };
     let unsigned = build_withdrawal_psbt(&fed, &utxos, &w).unwrap();
     assert_eq!(unsigned.inputs.len(), 2);
     let mut parts = vec![];

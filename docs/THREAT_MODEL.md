@@ -52,11 +52,26 @@ est inutilisable). Les clés Bitcoin ne sont pas rassemblées : chaque validateu
   automatisme.
 - Le journal de l’observateur peut perdre une livraison si le processus meurt après l’écriture et avant le retour.
   Les ponts s’appuient sur l’état de la chaîne (déjà crédité ou non), pas sur un rejeu aveugle.
-- Les frais de retrait Bitcoin sont fixés par la configuration, pas estimés. Un frais trop bas peut laisser un retrait
-  non confirmé jusqu’à ce que la fédération le constate. Les ponts refusent de construire un paiement sous 1 sat/vB
-  ou au-dessus du poids standard (400 000 unités : une cinquantaine d’entrées à 100 validateurs). Le déplacement de
-  la réserve vers un nouveau multisig est une seule transaction : au-delà de ce nombre d’UTXO, il échoue et la
-  réserve doit d’abord être consolidée (non automatisé).
+- Le frais de minage d’une transaction de la caisse suit son poids (`fee_rate_sat_vb` de la configuration, 2 par
+  défaut, avec un minimum), mais le taux n’est pas estimé d’après le marché : un taux trop bas peut laisser un retrait
+  non confirmé. Les ponts refusent de construire une transaction sous 1 sat/vB ou au-dessus du poids standard
+  (400 000 unités : une cinquantaine d’entrées à 100 validateurs). Pour que tout rachat et le déplacement de la
+  réserve tiennent toujours en une transaction, le coordinateur fusionne les plus petites sorties de la caisse dès
+  qu’elle en a plus que ce nombre (ou que `max_reserve_utxos`) ; un cosignataire ne signe une fusion que si sa propre
+  vue dépasse ce plafond et qu’elle en dépense exactement autant, et la chaîne ne passe le frais en perte qu’une fois
+  qu’un quorum l’a vérifiée sur Bitcoin (`AttestConsolidation`).
+- N’importe qui peut envoyer de la poussière à l’adresse de réserve. Les ponts ignorent toute sortie qui vaut moins que
+  le frais de sa propre entrée : la dépenser coûterait plus à la caisse qu’elle n’apporte. Une monnaie rendue aussi
+  petite reste de même sur Bitcoin sans être dépensée (et dans l’ancien multisig après un déplacement).
+- Une transaction Bitcoin ne justifie qu’une opération : la chaîne enregistre le txid de chaque règlement, déplacement
+  ou fusion et refuse de le compter une seconde fois (sinon un paiement pourrait régler un second rachat vers la même
+  adresse, ou un ancien déplacement être rejoué quand deux multisigs alternent). Le paiement d’un rachat est la
+  première sortie ; chaque entrée doit dépenser la sortie Taproot d’un multisig de la caisse, par sa feuille et son
+  bloc de contrôle. Un déplacement n’est attesté que s’il emporte toute la réserve (hors poussière) : un rachat payé à
+  l’adresse du nouveau multisig a la même forme, mais laisserait le reste derrière.
+- Un rachat dont la destination n’est pas un script Bitcoin standard (`P2PKH`, `P2SH`, `P2WPKH`, `P2WSH`, `P2TR`) est refusé à l’entrée (`RequestRedeem`). Si un rachat accepté s’avère impayable sur Bitcoin (montant inférieur au frais minimum de son paiement et au seuil de poussière), il ne bloque pas la file des retraits : les ponts le sautent et attestent automatiquement son remboursement (`AttestRefund`), reconverti en BTCf au quorum.
+- Un pont qui renvoie une PSBT invalide est ignoré : le coordinateur ne garde que les parts identiques à la
+  transaction qu’il a construite, aux signatures valides, et compte les signataires distincts.
 - Une clé Bitcoin déclarée par un candidat doit être un point valide de secp256k1 dont la coordonnée x n’est celle
   d’aucune autre clé de validateur ; sinon la chaîne la refuse (une seule clé invalide rendrait le multisig suivant
   impossible à construire).

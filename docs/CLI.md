@@ -59,6 +59,7 @@ btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json \
 | `--peer ADDR` | — | pair à contacter, répétable |
 | `--rpc ADDR` | désactivé | adresse d'écoute JSON-RPC |
 | `--web DIR` | désactivé | fichiers statiques servis par le nœud |
+| `--bridge FILE` | désactivé | configuration Bitcoin du pont (`btcf_getDepositAddress`, `btcf_getReserve`) |
 | `--block-ms N` | 100 | pause après un bloc finalisé avant la hauteur suivante, quand des transactions attendent |
 | `--idle-block-ms N` | 60000 | au plus un bloc vide par intervalle quand la chaîne est inactive (0 : un bloc tous les `--block-ms`) |
 | `--prune` | désactivé | efface du journal les blocs antérieurs au dernier instantané |
@@ -67,6 +68,39 @@ btcf-node run --dir .localnet/v0 --genesis .localnet/genesis.json \
 
 Variable d’environnement `BTCF_TRACE` (toute valeur) : une ligne par bloc finalisé sur la sortie d’erreur (nombre de
 transactions, tour, durée de la hauteur et de l’application, taille du mempool), pour mesurer le débit.
+
+### Pont Bitcoin (`btcf-bridge`)
+
+```sh
+btcf-bridge init --dir .localnet [--network regtest] [--confirmations 2] \
+  [--min-deposit 10000] [--withdrawal-fee 1000] [--fee-rate 2] [--max-reserve-utxos 0] [--start-height 0]
+btcf-bridge run --dir .localnet/v0 --config .localnet/bridge.json \
+  --node http://127.0.0.1:8899 [--node URL]... \
+  --bitcoind http://127.0.0.1:18443 --rpcuser USER --rpcpassword PASS \
+  --listen 127.0.0.1:9200 [--peer http://127.0.0.1:9201]... [--poll-ms 1000]
+```
+
+| Option `btcf-bridge init` | Défaut | Rôle |
+|---|---|---|
+| `--dir DIR` | `.localnet` | répertoire généré par `btcf-node genesis` (`genesis.json`, `vN/`) |
+| `--network NET` | `regtest` | réseau Bitcoin accepté (`regtest` ou `signet`) |
+| `--confirmations N` | `2` | confirmations Bitcoin exigées avant attestation |
+| `--min-deposit N` | `10000` | dépôt minimal, en sats |
+| `--withdrawal-fee N` | `1000` | frais de retrait minimaux, en sats |
+| `--fee-rate N` | `2` | taux de frais cible en sat/vB |
+| `--max-reserve-utxos N` | `0` | nombre d’UTXO de la caisse au-delà duquel les ponts les fusionnent (`0` : automatique, ce qu’une transaction standard à deux sorties peut dépenser ; une valeur plus grande est ramenée à ce plafond) |
+| `--start-height N` | `0` | hauteur Bitcoin de départ (utile sur Signet) |
+
+| Option `btcf-bridge run` | Défaut | Rôle |
+|---|---|---|
+| `--dir DIR` | requis | répertoire du pont (`bitcoin.key`, `bridge-state.json`) |
+| `--config FILE` | requis | chemin vers `bridge.json` |
+| `--node URL` | requis | URL JSON-RPC du nœud BTCf local, répétable (au moins une) |
+| `--bitcoind URL` | requis | URL JSON-RPC de `bitcoind` |
+| `--rpcuser USER` / `--rpcpassword PASS` | requis | identifiants RPC de `bitcoind` |
+| `--listen ADDR` | requis | adresse d’écoute JSON-RPC du pont (`bridge_*`) |
+| `--peer URL` | — | URL d’un pont pair, répétable |
+| `--poll-ms N` | `1000` | période de scrutation du pont, en ms |
 
 ### Instantanés d’état
 
@@ -159,9 +193,8 @@ Convertit des parts sBTCf en ticket de sortie (unbonding).
 Réclame un ticket après l'unbonding et le convertit en BTCf.
 `btcf claim --key alice.json --ticket 3`
 
-### `btcf redeem --key FILE --amount BTCF --address ADRESSE`
-Commande de rachat. Le message porte l'adresse Bitcoin où la caisse doit envoyer. La transaction paie le frais
-normal du réseau. Si la majorité des validateurs la voit, ils envoient les BTC.
+### `btcf redeem --key FILE --amount BTCF (--address ADRESSE | --script HEX)`
+Commande de rachat. Le message porte l'adresse Bitcoin (`--address`, ou directement le `scriptPubKey` en hexadécimal via `--script`) où la caisse doit envoyer. La transaction paie le frais normal du réseau. Si la majorité des validateurs la voit, ils envoient les BTC.
 `btcf redeem --key alice.json --amount 0.5 --address bcrt1q...`
 
 ### `btcf claim-rewards --key FILE`

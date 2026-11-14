@@ -103,8 +103,10 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
         bitcoin_keys: Vec::new(),
     };
     std::fs::write(net.join("genesis.json"), serde_json::to_vec(&genesis).unwrap()).unwrap();
-    let cfg: BridgeConfig = btcf_bridge::init(&net, "regtest", 2, 10_000, 1_000).unwrap();
+    let mut cfg: BridgeConfig = btcf_bridge::init(&net, "regtest", 2, 10_000, 1_000).unwrap();
     assert_eq!(cfg.threshold, 3);
+    // A 3-of-4 spends hundreds of outputs per standard transaction: a low cap makes step 8 merge.
+    cfg.max_reserve_utxos = 3;
     // `init` recorded the four Bitcoin keys in the genesis: the first reserve multisig is on chain.
     let genesis: Genesis = serde_json::from_slice(&std::fs::read(net.join("genesis.json")).unwrap()).unwrap();
     assert_eq!(genesis.bitcoin_keys.len(), 4);
@@ -328,6 +330,34 @@ fn bitcoin_regtest_deposit_mint_transfer_stake_redeem_settle() {
     });
     assert_eq!(status["bitcoin_sats"], status["ledger_sats"], "after the move, Bitcoin reserve == books: {status}");
     eprintln!("after the move, a redemption and a mint: {status}");
+
+    // 8. More mints than the reserve may hold outputs (3 here): the coordinator merges the three
+    //    smallest into one, the chain writes the miners' fee off once a quorum attested the merge,
+    //    and the books still match Bitcoin.
+    for k in 0..3 {
+        send_mint(&wallet, &new_reserve, &bob.pubkey().to_bytes(), &format!("0.0{}", k + 2));
+    }
+    rpc.call("generatetoaddress", json!([2, mining])).unwrap();
+    let credited = bob_before + UNIT / 10 + UNIT * 9 / 100;
+    wait_for("three more mints", 60, || (node(1).balance(&bob.pubkey()).ok()?["btcf"].as_u64()? >= credited).then_some(()));
+    let before = node(0).call("btcf_getLedger", json!([])).unwrap()["reserveTotal"].as_u64().unwrap();
+    wait_for("a merge of reserve outputs recorded on chain", 180, || {
+        rpc.call("generatetoaddress", json!([1, mining])).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        (node(2).call("btcf_getLedger", json!([])).ok()?["reserveTotal"].as_u64()? < before).then_some(())
+    });
+    let ledger = node(3).call("btcf_getLedger", json!([])).unwrap();
+    assert_eq!(ledger["reserveTotal"].as_u64().unwrap(), before - cfg.withdrawal_fee_sats, "the merge's miners' fee is written off");
+    let left = wait_for("a UTXO scan", 30, || rpc.call("scantxoutset", json!(["start", [format!("addr({new_reserve})")]])).ok());
+    assert_eq!(left["unspents"].as_array().unwrap().len(), 3, "{left}");
+    assert_eq!(btc_to_sats(&left["total_amount"].to_string()).unwrap(), ledger["reserveTotal"].as_u64().unwrap());
+    let status = wait_for("a reserve check after the merge", 60, || {
+        let v = RpcClient::new(&burls[coord]).unwrap().call("bridge_status", json!([])).ok()?;
+        let r = v["state"]["reserve"].clone();
+        (r["ledger_sats"] == ledger["reserveTotal"]).then_some(r)
+    });
+    assert_eq!(status["bitcoin_sats"], status["ledger_sats"], "after the merge, Bitcoin reserve == books: {status}");
+    eprintln!("after merging reserve outputs: {status}");
 
     // Every node agrees.
     let tip = node(0).slot().unwrap();

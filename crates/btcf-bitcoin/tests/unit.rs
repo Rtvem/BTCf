@@ -165,6 +165,7 @@ fn psbt_authorization_and_signatures() {
         payout_sats: 30_000,
         fee_sats: 1_000,
         max_fee_sats: 1_000,
+        fee_rate: 0,
         destination: f.reserve_script_pubkey().unwrap(),
     };
     let original = build_withdrawal_psbt(&f, &u, &w).unwrap();
@@ -380,6 +381,7 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
         payout_sats: 80_000,
         fee_sats: 1_000,
         max_fee_sats: 1_000,
+        fee_rate: 0,
         destination: f.reserve_script_pubkey().unwrap(),
     };
     let expected = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
@@ -391,4 +393,44 @@ fn multiple_inputs_are_selected_and_signed_deterministically() {
     sign_partial(&mut p, &f, &utxos, &w, &keys[1]).unwrap();
     let tx = finalize(&p, &f, &utxos, &w).unwrap();
     assert!(tx.input.iter().all(|i| i.witness.len() == 5));
+}
+
+#[test]
+fn the_fee_follows_the_weight_and_the_input_count_is_bounded() {
+    let secp = secp256k1::Secp256k1::new();
+    let keys: Vec<_> = (1..=100u8).map(|i| secp256k1::SecretKey::from_slice(&[i; 32]).unwrap()).collect();
+    let public = keys.iter().map(|k| PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, k))).collect();
+    let f = Federation::new(67, public).unwrap();
+    assert_eq!(fee_for(4_001, 1_000, 2), 2_002, "2 sats per started vbyte");
+    assert_eq!(fee_for(400, 1_000, 2), 1_000, "never below the minimum");
+    let k = max_inputs(&f, 2).unwrap();
+    let out = |n| vec![TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::from_bytes(vec![0; 34]) }; n];
+    assert!(spend_weight(&f, k, &out(2)).unwrap() <= MAX_STANDARD_WEIGHT);
+    assert!(spend_weight(&f, k + 1, &out(2)).unwrap() > MAX_STANDARD_WEIGHT);
+    assert!((40..60).contains(&k), "a 67-of-100 multisig spends {k} outputs per standard transaction");
+    let utxos: Vec<_> = (0..=k as u32)
+        .map(|n| ReserveUtxo {
+            outpoint: OutPoint { txid: Txid::from_byte_array([1; 32]), vout: n },
+            txout: TxOut { value: Amount::from_sat(100_000), script_pubkey: f.reserve_script_pubkey().unwrap() },
+            recipient: [0; 32],
+        })
+        .collect();
+    let mut w = Withdrawal {
+        payout_sats: 150_000,
+        fee_sats: 1_000,
+        max_fee_sats: 150_000,
+        fee_rate: 2,
+        destination: f.reserve_script_pubkey().unwrap(),
+    };
+    let p = build_withdrawal_psbt(&f, &utxos, &w).unwrap();
+    let weight = spend_weight(&f, 2, &p.unsigned_tx.output).unwrap();
+    let paid = p.unsigned_tx.output[0].value.to_sat();
+    assert_eq!(150_000 - paid, weight.div_ceil(4) * 2, "the payout bears the fee of its weight, not the fixed minimum");
+    w.max_fee_sats = 1_000;
+    assert!(build_withdrawal_psbt(&f, &utxos, &w).is_err(), "a fee over the maximum is refused");
+    w.max_fee_sats = u64::MAX;
+    w.payout_sats = 100_000 * (k as u64 + 1);
+    assert!(build_withdrawal_psbt(&f, &utxos, &w).is_err(), "one input too many for a standard transaction");
+    w.payout_sats = 100_000 * k as u64;
+    assert_eq!(build_withdrawal_psbt(&f, &utxos[..k], &w).unwrap().inputs.len(), k);
 }

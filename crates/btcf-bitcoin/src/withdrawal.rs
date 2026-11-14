@@ -22,12 +22,33 @@ pub struct ReserveUtxo {
     pub txout: TxOut,
     pub recipient: [u8; 32],
 }
+/// A payment out of the reserve. `payout_sats` leave the reserve; the destination receives them
+/// minus the miners' fee, which is `max(fee_sats, fee_rate × vsize)` and at most `max_fee_sats`.
 #[derive(Clone, Debug)]
 pub struct Withdrawal {
     pub payout_sats: u64,
+    /// Minimum fee.
     pub fee_sats: u64,
     pub max_fee_sats: u64,
+    /// Sats per virtual byte of the transaction.
+    pub fee_rate: u64,
     pub destination: ScriptBuf,
+}
+
+/// The miners' fee of a transaction of `weight`: `fee_rate` sats per vbyte, at least `min_sats`.
+pub fn fee_for(weight: u64, min_sats: u64, fee_rate: u64) -> u64 {
+    min_sats.max(fee_rate.saturating_mul(weight.div_ceil(4)))
+}
+
+/// The most federation outputs one standard transaction can spend to `outputs` outputs of at
+/// most 34 bytes of script (P2TR, P2WSH).
+pub fn max_inputs(fed: &Federation, outputs: usize) -> Result<usize> {
+    let out = vec![TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::from_bytes(vec![0; 34]) }; outputs];
+    let mut k = 0;
+    while spend_weight(fed, k + 1, &out)? <= MAX_STANDARD_WEIGHT {
+        k += 1;
+    }
+    Ok(k)
 }
 
 fn varint_len(n: usize) -> u64 {
@@ -95,10 +116,6 @@ pub fn build_withdrawal_psbt(
     if w.payout_sats == 0 || w.fee_sats > w.max_fee_sats {
         return Err(err("fee exceeds maximum"));
     }
-    let paid = w
-        .payout_sats
-        .checked_sub(w.fee_sats)
-        .ok_or_else(|| err("fee exceeds payout"))?;
     if !matches!(w.destination.len(), 22 | 23 | 25 | 34)
         || !(w.destination.is_p2wpkh()
             || w.destination.is_p2wsh()
@@ -108,9 +125,6 @@ pub fn build_withdrawal_psbt(
     {
         return Err(err("unsupported destination"));
     }
-    if paid < w.destination.minimal_non_dust().to_sat() {
-        return Err(err("dust payout"));
-    }
     let chosen = selected(fed, utxos, w.payout_sats)?;
     let total = chosen.iter().try_fold(0u64, |a, u| {
         a.checked_add(u.txout.value.to_sat())
@@ -119,7 +133,7 @@ pub fn build_withdrawal_psbt(
     let change = total - w.payout_sats;
     let change_script = fed.reserve_script_pubkey()?;
     let mut outputs = vec![TxOut {
-        value: Amount::from_sat(paid),
+        value: Amount::ZERO,
         script_pubkey: w.destination.clone(),
     }];
     if change > 0 {
@@ -138,10 +152,19 @@ pub fn build_withdrawal_psbt(
             chosen.len()
         )));
     }
-    // Bitcoin Core relays nothing below 1 sat/vB by default.
-    if w.fee_sats < weight.div_ceil(4) {
-        return Err(err(&format!("fee {} sats below 1 sat/vB for {} vB", w.fee_sats, weight.div_ceil(4))));
+    let fee = fee_for(weight, w.fee_sats, w.fee_rate);
+    if fee > w.max_fee_sats {
+        return Err(err(&format!("fee {fee} sats over the maximum {}", w.max_fee_sats)));
     }
+    // Bitcoin Core relays nothing below 1 sat/vB by default.
+    if fee < weight.div_ceil(4) {
+        return Err(err(&format!("fee {fee} sats below 1 sat/vB for {} vB", weight.div_ceil(4))));
+    }
+    let paid = w.payout_sats.checked_sub(fee).ok_or_else(|| err("fee exceeds payout"))?;
+    if paid < w.destination.minimal_non_dust().to_sat() {
+        return Err(err("dust payout"));
+    }
+    outputs[0].value = Amount::from_sat(paid);
     let tx = Transaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,

@@ -39,8 +39,8 @@ pub const MAX_TX_SIZE: usize = 12 * 1024;
 pub const MAX_RECENT_BLOCKHASHES: usize = 150;
 /// Longest Bitcoin output script a redemption may designate.
 pub const MAX_SCRIPT_LEN: usize = 80;
-/// Encoding of [`Runtime::snapshot`].
-pub const SNAPSHOT_VERSION: u32 = 1;
+/// Encoding of [`Runtime::snapshot`]. 2: Bitcoin transactions already recorded (`btc_spends`).
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// What [`Runtime::seal`] overwrote: with it, a sealed state gives back the state that its block
 /// header committed to ([`Runtime::unsealed`]).
@@ -127,6 +127,11 @@ pub enum Attestation {
     /// Bitcoin transaction `btc_txid` moved the whole reserve to the federation whose
     /// [`Custody::hash`] is `target`, paying `fee_sats` to miners.
     Rotation { btc_txid: [u8; 32], fee_sats: u64, target: [u8; 32] },
+    /// Bitcoin transaction `btc_txid` merged outputs of the current multisig into one of its
+    /// outputs, paying `fee_sats` to miners.
+    Consolidation { btc_txid: [u8; 32], fee_sats: u64 },
+    /// Redemption `id` cannot be paid on Bitcoin: refund it.
+    Refund { id: u64 },
 }
 
 /// A Bitcoin multisig of the reserve: compressed keys in ascending order and the signatures
@@ -345,6 +350,10 @@ pub struct Runtime {
     custody: Custody,
     /// The multisig before the last rotation: payments it made before the move stay verifiable.
     retired: Option<Custody>,
+    /// Every Bitcoin transaction a settlement, a reserve move or a merge was recorded for: one
+    /// Bitcoin transaction can never account for two of them (a payment replayed for another
+    /// redemption to the same address, an old move replayed when the same multisigs alternate).
+    btc_spends: Arc<BTreeSet<[u8; 32]>>,
     /// Recent block hashes, oldest first, with the signatures processed under each.
     recent: Recent,
     slot: u64,
@@ -481,6 +490,7 @@ impl Runtime {
             btc_keys,
             custody,
             retired: None,
+            btc_spends: Arc::default(),
             genesis_hash,
             fee_per_signature: genesis.fee_per_signature,
             bank,
@@ -526,6 +536,22 @@ impl Runtime {
 
     pub fn retired_custody(&self) -> Option<&Custody> {
         self.retired.as_ref()
+    }
+
+    /// Has Bitcoin transaction `txid` already been recorded (settlement, move or merge)?
+    pub fn btc_spent(&self, txid: &[u8; 32]) -> bool {
+        self.btc_spends.contains(txid)
+    }
+
+    fn record_btc_spend(&mut self, txid: [u8; 32]) {
+        Arc::make_mut(&mut self.btc_spends).insert(txid);
+    }
+
+    fn unused_btc_tx(&self, txid: &[u8; 32]) -> Result<(), TxError> {
+        match self.btc_spends.contains(txid) {
+            true => Err(TxError::Bank("BitcoinTxAlreadyUsed".into())),
+            false => Ok(()),
+        }
     }
 
     /// The multisig the reserve must be in: the Bitcoin keys of the active validators.
@@ -725,6 +751,51 @@ impl Runtime {
             return Err(TxError::InsufficientFundsForFee);
         }
 
+        // Token and PQ instructions mutate only `self.accounts` (journaled); skip cloning the rest of
+        // `Runtime` unless an instruction can touch bank/custody state.
+        let accounts_only = !system && decoded.iter().all(|d| matches!(d, Decoded::Token(_) | Decoded::Pq));
+        if accounts_only {
+            let fee_snap = (fee > 0).then(|| self.bank.fee_snapshot(&ctx.producer));
+            self.journal = Some(Vec::with_capacity(4));
+            if fee > 0 {
+                let payer = keys.keys[0];
+                let charged = self
+                    .debit(&payer, fee, 0)
+                    .and_then(|()| self.bank.collect_fee(ctx.producer, fee).map_err(|_| TxError::InsufficientFundsForFee));
+                if let Err(e) = charged {
+                    self.rollback_accounts(0);
+                    if let Some(snap) = fee_snap {
+                        self.bank.restore_fee(ctx.producer, snap);
+                    }
+                    return Err(e);
+                }
+            }
+            let mark = self.journal.as_ref().map_or(0, Vec::len);
+            let mut logs = Vec::new();
+            let mut status = Ok(());
+            for (ix, data) in tx.message.instructions.iter().zip(&decoded) {
+                let ix = Ix { keys: &keys, accounts: &ix.accounts };
+                if let Err(e) = self.execute(ctx, &ix, data, &mut logs) {
+                    status = Err(e);
+                    break;
+                }
+            }
+            if let Err(e) = status.clone() {
+                self.rollback_accounts(mark);
+                logs.push(format!("failed: {e:?}"));
+            }
+            if commit {
+                self.journal = None;
+                self.recent.record(recent, signature);
+            } else {
+                self.rollback_accounts(0);
+                if let Some(snap) = fee_snap {
+                    self.bank.restore_fee(ctx.producer, snap);
+                }
+            }
+            return Ok(Receipt { signature, fee, status, logs });
+        }
+
         // Executed in place: a failure restores the light copy and undoes the journal.
         let before = self.light_copy();
         self.journal = Some(Vec::new());
@@ -781,9 +852,8 @@ impl Runtime {
         snap
     }
 
-    /// Back to `snap` (taken when the journal held `mark` entries): accounts written since are
-    /// restored from the journal, everything else from the snapshot. Ends the journal at 0.
-    fn rollback(&mut self, snap: Self, mark: usize) {
+    /// Restores written accounts back to journal index `mark`. Ends the journal at `mark == 0`.
+    fn rollback_accounts(&mut self, mark: usize) {
         let mut journal = self.journal.take().unwrap_or_default();
         while journal.len() > mark {
             let (key, prev) = journal.pop().expect("longer than mark");
@@ -792,12 +862,20 @@ impl Runtime {
                 None => self.accounts.remove(&key),
             };
         }
+        self.journal = (mark > 0).then_some(journal);
+    }
+
+    /// Back to `snap` (taken when the journal held `mark` entries): accounts written since are
+    /// restored from the journal, everything else from the snapshot. Ends the journal at 0.
+    fn rollback(&mut self, snap: Self, mark: usize) {
+        self.rollback_accounts(mark);
+        let journal = self.journal.take();
         let accounts = std::mem::replace(&mut self.accounts, Accounts::placeholder());
         let recent = std::mem::replace(&mut self.recent, Recent::placeholder());
         *self = snap;
         self.accounts = accounts;
         self.recent = recent;
-        self.journal = (mark > 0).then_some(journal);
+        self.journal = journal;
     }
 
     /// Starts block `ctx`, before any of its transactions: closes every epoch that ended by its
@@ -879,8 +957,16 @@ impl Runtime {
         if rt.recent.is_empty() || rt.recent.len() > MAX_RECENT_BLOCKHASHES {
             return Err(SnapshotError::Inconsistent);
         }
+        // Bitcoin keys as Runtime::new and DeclareSigner accept them: on the curve, one x
+        // coordinate per key (the Taproot leaf only holds x).
+        fn distinct_x<'a>(keys: impl IntoIterator<Item = &'a [u8; 33]>) -> bool {
+            let mut seen = BTreeSet::new();
+            keys.into_iter().all(|k| secp256k1::PublicKey::from_slice(k).is_ok() && seen.insert(&k[1..]))
+        }
         let keys_ok = rt.pq_keys.values().all(|k| pq::is_valid_public_key(k))
-            && rt.btc_keys.values().chain(rt.custody.keys.iter()).all(|k| matches!(k[0], 2 | 3));
+            && distinct_x(rt.btc_keys.values())
+            && distinct_x(&rt.custody.keys)
+            && rt.retired.as_ref().is_none_or(|r| distinct_x(&r.keys));
         if !keys_ok || rt.accounts.values().any(|a| *a == Account::default()) {
             return Err(SnapshotError::Inconsistent);
         }
@@ -944,7 +1030,7 @@ impl Runtime {
                 BankInstruction::RequestRedeem { amount, min_sats_out, script_pubkey } => {
                     ix.expect_len(1)?;
                     let owner = ix.writable_signer(0)?;
-                    if script_pubkey.is_empty() || script_pubkey.len() > MAX_SCRIPT_LEN {
+                    if script_pubkey.len() > MAX_SCRIPT_LEN || !standard_destination(script_pubkey) {
                         return Err(TxError::InvalidScript);
                     }
                     if self.account(&owner).btcf < *amount {
@@ -1054,13 +1140,23 @@ impl Runtime {
                     let who = ix.signer(0)?;
                     let key: [u8; 33] = key.as_slice().try_into().map_err(|_| TxError::InvalidInstructionData)?;
                     // The reserve leaf uses x coordinates: a key off the curve, or sharing its x
-                    // with another validator's key, would make the next multisig unbuildable.
+                    // with another validator's key (or an active/retired reserve), would make the
+                    // next multisig unbuildable or reuse keys across custody sets.
+                    let own = self.btc_keys.get(&who).copied();
                     let taken = self
                         .btc_keys
                         .iter()
                         .filter(|(v, _)| **v != who)
                         .map(|(_, k)| *k)
                         .chain(self.bank.candidates().iter().filter(|(v, _)| **v != who).filter_map(|(_, c)| c.signing_key))
+                        .chain(
+                            self.custody
+                                .keys
+                                .iter()
+                                .chain(self.retired.iter().flat_map(|c| c.keys.iter()))
+                                .copied()
+                                .filter(|k| Some(*k) != own),
+                        )
                         .any(|k| k[1..] == key[1..]);
                     if secp256k1::PublicKey::from_slice(&key).is_err() || taken {
                         return Err(TxError::Bank("invalid or already used Bitcoin key".into()));
@@ -1125,9 +1221,11 @@ impl Runtime {
                     if !self.redeems.contains_key(id) {
                         return Err(btcf_chain::Error::UnknownRedeem.into());
                     }
+                    self.unused_btc_tx(btc_txid)?;
                     match self.attest(Attestation::Settle { id: *id, btc_txid: *btc_txid }, validator)? {
                         Some(by) => {
                             let payout = self.bank.settle_redeem(*id, &by)?;
+                            self.record_btc_spend(*btc_txid);
                             Arc::make_mut(&mut self.redeems).remove(id);
                             self.forget_redeem(*id);
                             logs.push(format!("redeem #{id} settled: {payout} sats in bitcoin tx {}", txid_hex(btc_txid)));
@@ -1146,6 +1244,7 @@ impl Runtime {
                     if *btc_txid == [0; 32] && (*fee_sats != 0 || self.bank.ledger().reserve_total != 0) {
                         return Err(TxError::Bank("ReserveNotEmpty".into()));
                     }
+                    self.unused_btc_tx(btc_txid)?;
                     // Attestations towards a multisig that is no longer the target can never add up.
                     self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { target: t, .. } if t != target));
                     let key = Attestation::Rotation { btc_txid: *btc_txid, fee_sats: *fee_sats, target: *target };
@@ -1155,8 +1254,11 @@ impl Runtime {
                             if *fee_sats > 0 {
                                 self.bank.write_down_reserve(*fee_sats, &by)?;
                             }
+                            if *btc_txid != [0; 32] {
+                                self.record_btc_spend(*btc_txid);
+                            }
                             self.retired = Some(std::mem::replace(&mut self.custody, next));
-                            self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { .. }));
+                            self.attestations.retain(|a, _| !matches!(a, Attestation::Rotation { .. } | Attestation::Consolidation { .. }));
                             logs.push(format!(
                                 "reserve moved to the {}-of-{} multisig of the active validators by bitcoin tx {} (fee {fee_sats} sats)",
                                 self.custody.threshold,
@@ -1165,6 +1267,40 @@ impl Runtime {
                             ));
                         }
                         None => logs.push("reserve rotation attestation recorded".into()),
+                    }
+                }
+                BankInstruction::AttestRefund { id } => {
+                    ix.expect_len(1)?;
+                    let validator = ix.signer(0)?;
+                    let owner = self.redeems.get(id).ok_or(btcf_chain::Error::UnknownRedeem)?.owner;
+                    match self.attest(Attestation::Refund { id: *id }, validator)? {
+                        Some(by) => {
+                            let (minted, payout) = self.bank.refund_redeem(now, *id, &by)?;
+                            Arc::make_mut(&mut self.redeems).remove(id);
+                            self.forget_redeem(*id);
+                            self.credit(&owner, minted, 0)?;
+                            logs.push(format!("redeem #{id} cannot be paid on Bitcoin: refunded {payout} sats -> {minted} fsat"));
+                        }
+                        None => logs.push(format!("redeem #{id} refund attestation recorded")),
+                    }
+                }
+                BankInstruction::AttestConsolidation { btc_txid, fee_sats } => {
+                    ix.expect_len(1)?;
+                    let validator = ix.signer(0)?;
+                    if self.custody.keys.is_empty() || *btc_txid == [0; 32] {
+                        return Err(TxError::Bank("NoReserve".into()));
+                    }
+                    self.unused_btc_tx(btc_txid)?;
+                    match self.attest(Attestation::Consolidation { btc_txid: *btc_txid, fee_sats: *fee_sats }, validator)? {
+                        Some(by) => {
+                            if *fee_sats > 0 {
+                                self.bank.write_down_reserve(*fee_sats, &by)?;
+                            }
+                            self.record_btc_spend(*btc_txid);
+                            self.attestations.retain(|a, _| !matches!(a, Attestation::Consolidation { btc_txid: t, .. } if t == btc_txid));
+                            logs.push(format!("reserve outputs merged by bitcoin tx {} (fee {fee_sats} sats)", txid_hex(btc_txid)));
+                        }
+                        None => logs.push("reserve consolidation attestation recorded".into()),
                     }
                 }
             },
@@ -1192,7 +1328,7 @@ impl Runtime {
     }
 
     fn forget_redeem(&mut self, id: u64) {
-        self.attestations.retain(|a, _| !matches!(a, Attestation::Settle { id: i, .. } if *i == id));
+        self.attestations.retain(|a, _| !matches!(a, Attestation::Settle { id: i, .. } | Attestation::Refund { id: i } if *i == id));
     }
 
     // ---------------------------------------------------------------- integrity
@@ -1291,6 +1427,10 @@ impl Runtime {
         h.update(pq_keys);
         section(&mut h, b"btc-keys", self.btc_keys.iter().map(|(k, key)| [k.as_ref(), key.as_slice()].concat()));
         section(&mut h, b"custody", std::iter::once(&self.custody).chain(&self.retired).map(|c| c.hash().to_vec()));
+        // Absent while empty: a state without one hashes as before the set existed.
+        if !self.btc_spends.is_empty() {
+            section(&mut h, b"btc-spends", self.btc_spends.iter().map(|t| t.to_vec()));
+        }
         section(&mut h, b"balances", self.bank.validator_balances().iter().map(|(k, b)| [k.as_ref(), &b.to_le_bytes()].concat()));
         section(&mut h, b"tickets", self.bank.tickets().iter().map(|(id, t)| {
             [id.to_le_bytes(), t.assets.to_le_bytes(), t.unlock_ts.to_le_bytes()].concat()
@@ -1332,6 +1472,18 @@ fn section(h: &mut Sha256, name: &[u8], items: impl Iterator<Item = Vec<u8>>) {
         n += 1;
     }
     h.update(n.to_le_bytes());
+}
+
+/// An output script a Bitcoin payment can go to: P2PKH, P2SH, P2WPKH, P2WSH or P2TR. Any other
+/// script would be refused by the bridges, and the redemption could never be paid.
+pub fn standard_destination(s: &[u8]) -> bool {
+    match s.len() {
+        25 => s[..3] == [0x76, 0xa9, 0x14] && s[23..] == [0x88, 0xac],
+        23 => s[..2] == [0xa9, 0x14] && s[22] == 0x87,
+        22 => s[..2] == [0x00, 0x14],
+        34 => s[..2] == [0x00, 0x20] || s[..2] == [0x51, 0x20],
+        _ => false,
+    }
 }
 
 /// A Bitcoin txid stored in internal byte order, displayed the way Bitcoin tools show it (reversed).

@@ -394,6 +394,24 @@ impl<V: ValidatorId> Bank<V> {
         Ok(amount)
     }
 
+    /// Snapshot of the ledger and `producer`'s reward balance before [`Bank::collect_fee`].
+    pub fn fee_snapshot(&self, producer: &V) -> (Ledger, Option<u64>) {
+        (self.ledger, self.balances.get(producer).copied())
+    }
+
+    /// Restores the ledger and `producer`'s reward balance from [`Bank::fee_snapshot`].
+    pub fn restore_fee(&mut self, producer: V, (ledger, balance): (Ledger, Option<u64>)) {
+        self.ledger = ledger;
+        match balance {
+            Some(b) => {
+                self.balances.insert(producer, b);
+            }
+            None => {
+                self.balances.remove(&producer);
+            }
+        }
+    }
+
     /// Credits a transaction fee paid in liquid BTCf to the block producer (an active validator).
     pub fn collect_fee(&mut self, producer: V, amount: u64) -> Result<()> {
         if !self.validators.contains_key(&producer) {

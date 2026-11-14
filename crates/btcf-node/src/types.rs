@@ -102,7 +102,10 @@ impl Block {
         h.update(b"btcf-txs-v1");
         h.update((txs.len() as u64).to_le_bytes());
         for tx in txs {
-            h.update(tx.signatures.first().map(|s| s.as_ref()).unwrap_or(&[0u8; 64]));
+            h.update((tx.signatures.len() as u64).to_le_bytes());
+            for s in &tx.signatures {
+                h.update(s.as_ref());
+            }
             h.update(tx.message.hash().as_ref());
         }
         Hash::new_from_array(h.finalize().into())
@@ -270,18 +273,30 @@ impl Certificate {
             return false;
         }
         let q = 2 * n / 3 + 1;
-        let msg = Vote::payload(chain, VoteKind::Precommit, self.height, self.round, &Some(self.block));
-        let mut seen: Vec<Pubkey> = Vec::new();
-        for p in &self.votes {
-            if !validators.contains(&p.validator) || seen.contains(&p.validator) {
-                return false;
-            }
-            if !hybrid_ok(&p.validator, &msg, &p.signature, &p.pq_signature, pq_keys) {
-                return false;
-            }
-            seen.push(p.validator);
+        if self.votes.len() < q {
+            return false;
         }
-        seen.len() >= q
+        let mut seen = std::collections::HashSet::with_capacity(self.votes.len());
+        for p in &self.votes {
+            if !validators.contains(&p.validator) || !seen.insert(p.validator) {
+                return false;
+            }
+        }
+        let msg = Vote::payload(chain, VoteKind::Precommit, self.height, self.round, &Some(self.block));
+        let msg_ref = msg.as_slice();
+        let workers = std::thread::available_parallelism().map_or(1, |k| k.get()).min(4);
+        if self.votes.len() < 8 || workers <= 1 {
+            return self.votes.iter().all(|p| hybrid_ok(&p.validator, msg_ref, &p.signature, &p.pq_signature, pq_keys));
+        }
+        let chunk_size = self.votes.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .votes
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || chunk.iter().all(|p| hybrid_ok(&p.validator, msg_ref, &p.signature, &p.pq_signature, pq_keys))))
+                .collect();
+            handles.into_iter().all(|h| h.join().unwrap_or(false))
+        })
     }
 }
 
@@ -354,6 +369,66 @@ mod tests {
         let mut forged = c.clone();
         forged.header.timestamp = 1;
         assert!(!forged.verify(&PqKeys::new()), "the signature covers the header");
+    }
+
+    #[test]
+    fn tx_root_and_compact_rebuild_commit_to_all_signatures() {
+        let id = Identity::from(Keypair::new_from_array([3; 32]));
+        let payer = Keypair::new_from_array([4; 32]);
+        let cosigner = Keypair::new_from_array([5; 32]);
+        let ix = solana_instruction::Instruction::new_with_bytes(
+            payer.pubkey(),
+            &[1],
+            vec![solana_instruction::AccountMeta::new_readonly(cosigner.pubkey(), true)],
+        );
+        let tx = Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer, &cosigner], Hash::default());
+        assert_eq!(tx.signatures.len(), 2);
+
+        let header = BlockHeader {
+            height: 5,
+            parent: Hash::default(),
+            timestamp: 0,
+            producer: id.pubkey(),
+            tx_root: Block::tx_root(std::slice::from_ref(&tx)),
+            state_hash: Hash::default(),
+        };
+        let p = Proposal::new(&id, Hash::default(), 5, 0, None, Block { header, txs: vec![tx.clone()] });
+        let c = p.compact();
+        assert_eq!(c.rebuild(vec![tx.clone()]), Some(p));
+
+        let mut mutated = tx;
+        mutated.signatures[1] = Signature::from([9u8; 64]);
+        assert_ne!(Block::tx_root(std::slice::from_ref(&mutated)), c.header.tx_root);
+        assert_eq!(c.rebuild(vec![mutated]), None, "second signature must be covered by tx_root");
+    }
+
+    #[test]
+    fn parallel_certificate_verification_enforces_quorum_and_rejects_bad_votes() {
+        let chain = Hash::new_from_array([7; 32]);
+        let block = Hash::new_from_array([8; 32]);
+        let ids: Vec<Identity> = (10u8..20).map(|i| Identity::new(Keypair::new_from_array([i; 32]), Some(PqKeypair::from_seed([i; 32])))).collect();
+        let validators: Vec<Pubkey> = ids.iter().map(Identity::pubkey).collect();
+        let pq_keys: PqKeys = ids.iter().map(|id| (id.pubkey(), Arc::from(&id.pq.as_ref().unwrap().public_key()[..]))).collect();
+
+        let make_precommit = |v: &Vote| Precommit { validator: v.validator, signature: v.signature, pq_signature: v.pq_signature.clone() };
+        let votes: Vec<Precommit> = ids[..8].iter().map(|id| make_precommit(&Vote::new(id, chain, VoteKind::Precommit, 12, 0, Some(block)))).collect();
+        // Quorum for 10 validators is floor(20/3)+1 = 7; 8 votes triggers the parallel path (>= 8).
+        let cert = Certificate { height: 12, round: 0, block, votes: votes.clone() };
+        assert!(cert.verify(&chain, &validators, &pq_keys));
+
+        // Fewer than quorum fails fast.
+        let short = Certificate { height: 12, round: 0, block, votes: votes[..6].to_vec() };
+        assert!(!short.verify(&chain, &validators, &pq_keys));
+
+        // Duplicate voter fails.
+        let mut dup = votes.clone();
+        dup[7] = dup[0].clone();
+        assert!(!Certificate { height: 12, round: 0, block, votes: dup }.verify(&chain, &validators, &pq_keys));
+
+        // Corrupted PQ signature inside a chunk fails.
+        let mut forged = votes;
+        forged[6].pq_signature[0] ^= 1;
+        assert!(!Certificate { height: 12, round: 0, block, votes: forged }.verify(&chain, &validators, &pq_keys));
     }
 }
 

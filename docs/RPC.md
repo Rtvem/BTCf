@@ -52,8 +52,9 @@ réussit ou échoue seul.
 | `btcf_getValidators` | `[ { pubkey, active, points, unclaimed } ]` |
 | `btcf_getRedeems` | `[ { id, owner, payoutSats, scriptPubkey (hex) } ]` rachats en attente de paiement Bitcoin |
 | `btcf_getTickets(owner?)` | `[ { id, owner, assets, unlockTs } ]` tickets de sortie du staking |
-| `btcf_getFees` | `{ feePerSignature, mintFeeBps, redeemFeeBps, minDepositSats, minRedeemSats, minStake, unbondingSeconds, btcConfirmations }` |
-| `btcf_getDepositAddress(pubkey)` | `{ address, tapscript (hex), network, confirmations, minDepositSats }` adresse Bitcoin Taproot (P2TR) propre au bénéficiaire et la feuille qui la dépense (SPEC §8) |
+| `btcf_getFees` | `{ feePerSignature, mintFeeBps, redeemFeeBps, minDepositSats, minRedeemSats, minStake, unbondingSeconds, btcConfirmations, btcWithdrawalFeeSats, btcFeeRateSatVb }` : `btcWithdrawalFeeSats` est le frais de minage d'un rachat à une entrée avec monnaie rendue, payé par le multisig actuel ; il suit le poids de la transaction (`btcFeeRateSatVb` sats par vbyte, avec un minimum configuré) |
+| `btcf_getDepositAddress(pubkey)` | `{ address, opReturn (hex), network, confirmations, minDepositSats }` : comment émettre vers `pubkey` (SPEC §8). Une transaction Bitcoin paie `address` (l'adresse de réserve, la même pour tous ; celle du multisig cible pendant un déplacement) et porte `opReturn` (les 32 octets du compte) dans une sortie `OP_RETURN` |
+| `btcf_getBitcoinTxStatus(txid)` | `{ used }` : la chaîne a-t-elle déjà enregistré cette transaction Bitcoin pour un règlement, un déplacement ou une fusion de la réserve ? Une transaction n'en justifie qu'un |
 | `btcf_getReserve` | `{ address, network, threshold, signers, custody, rotation, retired, validators, totalSats, committedSats, freeSats }` : `address` est l'adresse où émettre (celle du multisig cible pendant un déplacement) ; `custody`, `rotation` (ou `null`) et `retired` (ou `null`) décrivent chacun un multisig `{ threshold, keys, hash, address }` ; `validators` liste `{ pubkey, bitcoinKey }` des validateurs actifs |
 | `btcf_getNetwork` | `{ slot, timestamp, validators, quorum, producer, finalityMs, firstBlock, snapshotBase }` : `firstBlock` est le plus ancien bloc que le nœud peut servir (1 sauf nœud élagué ou démarré d’un instantané), `snapshotBase` la hauteur du dernier instantané d’état |
 
@@ -89,7 +90,10 @@ Encodages de référence de chaque instruction et d'une transaction signée comp
 script_pubkey }` `[owner]`, `2 SettleRedeem` (fédération), `3 RefundRedeem` (fédération), `4 Stake { amount,
 min_shares_out }` `[owner]`, `5 RequestUnstake { shares, min_assets_out }` `[owner]`, `6 ClaimUnstake { ticket }`
 `[owner]`, `7 ClaimValidatorRewards` `[validator]`, `8 AdvanceEpoch` `[]`, `9 WriteDownReserve`, `10 WriteUpReserve`,
-`11 SetValidators` (fédération).
+`11 SetValidators` (fédération), `12 AttestDeposit { txid, vout, sats }` `[recipient, validator]`, `13 AttestSettle { id,
+btc_txid }` `[validator]`, `14 Join` `[account]`, `15 DeclareSigner { key }` `[account]`, `16 Check { hash }` `[account]`,
+`17 Leave` `[account]`, `18 RegisterPqKey { key }` `[account]`, `19 AttestRotation { btc_txid, fee_sats, target }`
+`[validator]`, `20 AttestConsolidation { btc_txid, fee_sats }` `[validator]`, `21 AttestRefund { id }` `[validator]`.
 
 Frais réseau : `feePerSignature × nombre de signatures`, en fsat, payés par le premier signataire (qui peut être un
 sponsor différent du titulaire des fonds). Les opérations de la fédération, `ClaimValidatorRewards` et `AdvanceEpoch`

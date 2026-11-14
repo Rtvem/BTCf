@@ -56,7 +56,13 @@ impl Chain {
     }
 
     fn ctx(&self) -> BlockContext {
-        let producer = self.validators[(self.slot as usize) % self.validators.len()].pubkey();
+        let active: Vec<Pubkey> = self
+            .validators
+            .iter()
+            .map(Signer::pubkey)
+            .filter(|k| self.rt.bank().validators().contains_key(k))
+            .collect();
+        let producer = active[(self.slot as usize) % active.len()];
         BlockContext { slot: self.slot + 1, timestamp: self.now, producer }
     }
 
@@ -411,6 +417,14 @@ fn independent_attestations_credit_a_deposit_and_settle_a_redemption_at_quorum()
     assert_eq!(c.rt.bank().ledger().reserve_committed, 0);
     let tx = c.tx(&[ix::attest_settle(id, [0xee; 32], &v[3].pubkey())], &[&v[3]]);
     assert!(c.run(&tx).is_err(), "a settled redemption cannot be attested again");
+
+    // A second redemption to the same address: the first payment cannot settle it too.
+    let script = vec![0x51, 0x20].into_iter().chain([3u8; 32]).collect();
+    let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), minted / 4, 0, script)], &[&alice]);
+    c.run(&tx).unwrap();
+    let id = *c.rt.redeems().keys().next().unwrap();
+    let tx = c.tx(&[ix::attest_settle(id, [0xee; 32], &v[0].pubkey())], &[&v[0]]);
+    assert_eq!(c.run(&tx), Err(TxError::Bank("BitcoinTxAlreadyUsed".into())), "one Bitcoin payment settles one redemption");
 }
 
 #[test]
@@ -475,6 +489,60 @@ fn the_reserve_multisig_follows_the_active_validators() {
     assert_eq!(c.rt.bank().ledger().reserve_total, UNIT - 1_000, "the miners' fee is written off");
     assert!(c.rt.attestations().is_empty());
     assert!(attest(&mut c, &v[0], [8; 32], next.hash()).is_err(), "nothing left to move");
+}
+
+#[test]
+fn a_redemption_that_cannot_be_paid_is_refunded_by_attestations() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([63; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    // Only scripts a Bitcoin payment can go to: an OP_RETURN or a bare script would block the queue.
+    for bad in [vec![0x6a, 0x01, 0x00], vec![0x51], [vec![0x52, 0x20], vec![1; 32]].concat()] {
+        let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), UNIT / 10, 0, bad)], &[&alice]);
+        assert_eq!(c.run(&tx).unwrap().status, Err(TxError::InvalidScript));
+    }
+    let p2wpkh = [vec![0x00, 0x14], vec![2; 20]].concat();
+    let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), UNIT / 10, 0, p2wpkh)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    let id = *c.rt.redeems().keys().next().unwrap();
+    let before = c.rt.account(&alice.pubkey()).btcf;
+    for (i, k) in v.iter().take(3).enumerate() {
+        let tx = c.tx(&[ix::attest_refund(id, &k.pubkey())], &[k]);
+        assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+        assert_eq!(c.rt.redeems().contains_key(&id), i < 2, "refunded at the quorum (3 of 4)");
+    }
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, before + UNIT / 10, "the owner gets the BTCf back");
+    assert_eq!(c.rt.bank().ledger().reserve_committed, 0);
+    assert!(c.rt.attestations().is_empty());
+    let tx = c.tx(&[ix::attest_refund(id, &v[3].pubkey())], &[&v[3]]);
+    assert!(c.run(&tx).is_err(), "nothing left to refund");
+}
+
+#[test]
+fn a_merge_of_reserve_outputs_writes_its_fee_off_once() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([62; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+    let attest = |c: &mut Chain, k: &Keypair, txid: [u8; 32], fee: u64| {
+        let tx = c.tx(&[ix::attest_consolidation(txid, fee, &k.pubkey())], &[k]);
+        c.run(&tx)
+    };
+    assert!(attest(&mut c, &v[0], [0; 32], 700).is_err(), "a merge names its Bitcoin transaction");
+    // Two validators agree on the fee, one disagrees: no quorum (3 of 4) yet.
+    assert_eq!(attest(&mut c, &v[0], [9; 32], 700).unwrap().status, Ok(()));
+    assert_eq!(attest(&mut c, &v[1], [9; 32], 700).unwrap().status, Ok(()));
+    assert_eq!(attest(&mut c, &v[2], [9; 32], 999).unwrap().status, Ok(()));
+    assert_eq!(c.rt.bank().ledger().reserve_total, UNIT);
+    assert!(!c.rt.btc_spent(&[9; 32]));
+    let before = c.rt.state_hash();
+    assert_eq!(attest(&mut c, &v[3], [9; 32], 700).unwrap().status, Ok(()));
+    assert_eq!(c.rt.bank().ledger().reserve_total, UNIT - 700, "the miners' fee is written off");
+    assert!(c.rt.btc_spent(&[9; 32]));
+    assert!(c.rt.attestations().is_empty(), "the other fee's attestation is dropped with it");
+    assert_ne!(c.rt.state_hash(), before);
+    assert_eq!(attest(&mut c, &v[2], [9; 32], 700), Err(TxError::Bank("BitcoinTxAlreadyUsed".into())), "counted once");
 }
 
 #[test]
@@ -599,4 +667,157 @@ fn an_ml_dsa_protected_account_needs_both_signatures() {
     // Unprotected accounts keep working with ed25519 only.
     let tx = c.tx(&[ix::transfer(&bob.pubkey(), &alice.pubkey(), 1)], &[&bob]);
     assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+}
+
+#[test]
+fn an_unpayable_redemption_is_refused_upfront_or_refunded_at_quorum() {
+    let mut c = Chain::new(4);
+    let v = c.first(4);
+    let alice = Keypair::new_from_array([70; 32]);
+    let bob = Keypair::new_from_array([71; 32]);
+    c.deposit(&alice.pubkey(), UNIT);
+
+    // Non-standard Bitcoin output scripts (empty, OP_RETURN, wrong length) are refused at RequestRedeem.
+    for bad in [vec![], vec![0x6a, 0x04, 1, 2, 3, 4], vec![0x51; 10], vec![0x51, 0x20]] {
+        let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), 50_000, 0, bad)], &[&alice]);
+        assert_eq!(c.run(&tx).unwrap().status, Err(TxError::InvalidScript));
+    }
+    assert!(c.rt.redeems().is_empty());
+
+    // Valid P2WPKH destination (0x00 0x14 <20 bytes>) is accepted and locks reserve_committed.
+    let mut p2wpkh = vec![0x00, 0x14];
+    p2wpkh.extend_from_slice(&[7u8; 20]);
+    let redeem_amount = 100_000;
+    let before_btcf = c.rt.account(&alice.pubkey()).btcf;
+    let tx = c.tx(&[ix::request_redeem(&alice.pubkey(), redeem_amount, 0, p2wpkh)], &[&alice]);
+    assert_eq!(c.run(&tx).unwrap().status, Ok(()));
+    assert_eq!(c.rt.redeems().len(), 1);
+    assert!(c.rt.bank().ledger().reserve_committed > 0);
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, before_btcf - redeem_amount - 5);
+
+    // Unknown redemption id is rejected.
+    let bad_id = c.tx(&[ix::attest_refund(99, &v[0].pubkey())], &[&v[0]]);
+    assert_eq!(c.run(&bad_id), Err(btcf_chain::Error::UnknownRedeem.into()));
+
+    // Non-validator cannot attest a refund.
+    let non_val = c.tx(&[ix::attest_refund(0, &bob.pubkey())], &[&bob]);
+    assert_eq!(c.run(&non_val), Err(btcf_chain::Error::UnknownValidator.into()));
+
+    // First two validators attest: below quorum (3 of 4), redemption still pending.
+    assert_eq!(c.run(&c.tx(&[ix::attest_refund(0, &v[0].pubkey())], &[&v[0]])).unwrap().status, Ok(()));
+    assert_eq!(c.run(&c.tx(&[ix::attest_refund(0, &v[0].pubkey())], &[&v[0]])), Err(btcf_chain::Error::DuplicateAttester.into()));
+    assert_eq!(c.run(&c.tx(&[ix::attest_refund(0, &v[1].pubkey())], &[&v[1]])).unwrap().status, Ok(()));
+    assert_eq!(c.rt.redeems().len(), 1);
+
+    // Third validator reaches quorum: redemption is removed, reserve_committed is released, and alice is credited.
+    let before_refund = c.rt.account(&alice.pubkey()).btcf;
+    assert_eq!(c.run(&c.tx(&[ix::attest_refund(0, &v[2].pubkey())], &[&v[2]])).unwrap().status, Ok(()));
+    assert!(c.rt.redeems().is_empty());
+    assert!(c.rt.attestations().is_empty());
+    assert_eq!(c.rt.bank().ledger().reserve_committed, 0);
+    assert!(c.rt.account(&alice.pubkey()).btcf > before_refund);
+
+    // Fourth validator attesting after quorum fails with UnknownRedeem.
+    assert_eq!(c.run(&c.tx(&[ix::attest_refund(0, &v[3].pubkey())], &[&v[3]])), Err(btcf_chain::Error::UnknownRedeem.into()));
+}
+
+#[test]
+fn declare_signer_rejects_custody_and_retired_bitcoin_key_collisions() {
+    let mut c = Chain::with_bitcoin(4);
+    let v = c.first(4);
+    let bob = Keypair::new_from_array([73; 32]);
+    c.deposit(&v[3].pubkey(), 2 * UNIT);
+    c.deposit(&bob.pubkey(), 2 * UNIT);
+
+    // v[3] leaves; its genesis key btc_key(4) remains in active custody until rotation.
+    assert_eq!(c.run(&c.tx(&[ix::leave(&v[3].pubkey())], &[&v[3]])).unwrap().status, Ok(()));
+    assert!(c.rt.custody().keys.contains(&btc_key(4)));
+
+    // Rotate active custody to v[0..3] so btc_key(4) moves into retired custody.
+    let target = c.rt.target_custody().hash();
+    for k in &v[..3] {
+        assert_eq!(c.run(&c.tx(&[ix::attest_rotation([0xaa; 32], 500, target, &k.pubkey())], &[k])).unwrap().status, Ok(()));
+    }
+    assert!(c.rt.retired_custody().is_some_and(|r| r.keys.contains(&btc_key(4))));
+
+    // v[3] and bob join as candidates and complete 20 probation checks.
+    let v3_pq = c.protect(&v[3], 4);
+    let bob_pq = c.protect(&bob, 73);
+    assert_eq!(c.run(&c.pq_tx(&[ix::join(&v[3].pubkey())], &[&v[3]], &[(&v[3], &v3_pq)])).unwrap().status, Ok(()));
+    assert_eq!(c.run(&c.pq_tx(&[ix::join(&bob.pubkey())], &[&bob], &[(&bob, &bob_pq)])).unwrap().status, Ok(()));
+    c.advance_to(T0 + OBSERVE_AFTER + 10);
+    for _ in 0..btcf_chain::MIN_CHECKS {
+        let h = c.rt.latest_blockhash().to_bytes();
+        assert_eq!(c.run(&c.pq_tx(&[ix::check(&v[3].pubkey(), h)], &[&v[3]], &[(&v[3], &v3_pq)])).unwrap().status, Ok(()));
+        let h = c.rt.latest_blockhash().to_bytes();
+        assert_eq!(c.run(&c.pq_tx(&[ix::check(&bob.pubkey(), h)], &[&bob], &[(&bob, &bob_pq)])).unwrap().status, Ok(()));
+    }
+    c.advance_to(T0 + VOTE_AFTER + 10);
+
+    // v[3] declares a new key btc_key(10) and is seated on the next epoch, removing btc_key(4) from btc_keys
+    // while retired_custody still holds btc_key(4).
+    assert_eq!(c.run(&c.pq_tx(&[ix::declare_signer(&v[3].pubkey(), btc_key(10))], &[&v[3]], &[(&v[3], &v3_pq)])).unwrap().status, Ok(()));
+    let end = c.rt.bank().ledger().epoch_end_ts().unwrap();
+    c.advance_to(end);
+    assert_eq!(c.rt.btc_keys().get(&v[3].pubkey()), Some(&btc_key(10)));
+
+    // Bob cannot reuse btc_key(4) or its parity-flipped twin even though btc_keys no longer has it.
+    let mut flipped = btc_key(4);
+    flipped[0] ^= 1;
+    for bad in [btc_key(4), flipped] {
+        let tx = c.pq_tx(&[ix::declare_signer(&bob.pubkey(), bad)], &[&bob], &[(&bob, &bob_pq)]);
+        assert!(c.run(&tx).unwrap().status.is_err());
+    }
+    let ok = c.pq_tx(&[ix::declare_signer(&bob.pubkey(), btc_key(11))], &[&bob], &[(&bob, &bob_pq)]);
+    assert_eq!(c.run(&ok).unwrap().status, Ok(()));
+}
+
+#[test]
+fn accounts_only_fast_path_rolls_back_identically_on_success_failure_and_simulate() {
+    let mut c = Chain::new(4);
+    let (alice, bob, carol) =
+        (Keypair::new_from_array([81; 32]), Keypair::new_from_array([82; 32]), Keypair::new_from_array([83; 32]));
+    c.deposit(&alice.pubkey(), 2 * UNIT);
+
+    // Stake briefly so alice also holds sBTCf shares to exercise TransferShares on the fast path.
+    assert_eq!(c.run(&c.tx(&[ix::stake(&alice.pubkey(), UNIT, 0)], &[&alice])).unwrap().status, Ok(()));
+    let shares = c.rt.account(&alice.pubkey()).sbtcf;
+    let before_all = c.rt.clone();
+    let ctx = c.ctx();
+
+    // Failing simulate: partial token transfer fails -> state (accounts + bank fee balance) unchanged.
+    let failing = c.tx(
+        &[ix::transfer(&alice.pubkey(), &bob.pubkey(), 500), ix::transfer(&alice.pubkey(), &carol.pubkey(), 5 * UNIT)],
+        &[&alice],
+    );
+    assert_eq!(c.rt.simulate(&ctx, &failing).unwrap().status, Err(TxError::InsufficientBalance));
+    assert_eq!(c.rt, before_all);
+
+    // Unknown producer on fee collection rolls back debit and ledger/validator balance cleanly.
+    let bad_ctx = BlockContext { slot: ctx.slot, timestamp: ctx.timestamp, producer: carol.pubkey() };
+    assert_eq!(c.rt.simulate(&bad_ctx, &failing), Err(TxError::InsufficientFundsForFee));
+    assert_eq!(c.rt, before_all);
+
+    // Failing process: second transfer fails -> first transfer rolled back, fee charged once to producer.
+    let alice_before = c.rt.account(&alice.pubkey()).btcf;
+    let producer_before = c.rt.bank().validator_balances().get(&ctx.producer).copied().unwrap_or(0);
+    let r = c.rt.process(&ctx, &failing).unwrap();
+    assert_eq!(r.status, Err(TxError::InsufficientBalance));
+    assert_eq!(r.fee, 5);
+    assert_eq!(c.rt.account(&alice.pubkey()).btcf, alice_before - 5);
+    assert_eq!(c.rt.account(&bob.pubkey()), Account::default());
+    assert_eq!(c.rt.bank().validator_balances()[&ctx.producer], producer_before + 5);
+
+    // Succeeding Token Transfer + TransferShares + PQ noop batch.
+    let pq = c.protect(&alice, 81);
+    let ok = c.pq_tx(
+        &[ix::transfer(&alice.pubkey(), &bob.pubkey(), 1_000), ix::transfer_shares(&alice.pubkey(), &carol.pubkey(), shares / 2)],
+        &[&alice],
+        &[(&alice, &pq)],
+    );
+    assert_eq!(c.rt.simulate(&c.ctx(), &ok).unwrap().status, Ok(()));
+    let r = c.run(&ok).unwrap();
+    assert_eq!(r.status, Ok(()));
+    assert_eq!(c.rt.account(&bob.pubkey()).btcf, 1_000);
+    assert_eq!(c.rt.account(&carol.pubkey()).sbtcf, shares / 2);
 }
